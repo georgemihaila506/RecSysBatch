@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 8 — Exactly-Once Resume &amp; the Double-Count Bug · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 4 · Lesson 8 · ⚙ exactly-once aggregation</p>
+<h1>Exactly-Once Resume &amp; the Double-Count Bug</h1>
+<p class="subtitle">Resume sounds safe. For additive counts, a naive resume silently inflates your model.</p>
+
+<p>
+Lesson 7 made enrichment resumable: the store is keyed by <code>movieId</code>, so
+re-fetching a movie just <em>overwrites</em> its record — re-doing it changes
+nothing. That property has a name: <strong>idempotent</strong>. The co-occurrence
+model does <em>not</em> have it, and that difference is a trap.
+</p>
+
+<h2>Why additive counts aren't idempotent</h2>
+<p>
+Merging a shard means <code>model += shard_counts</code>. Addition. Do it twice and
+the counts double. So if a crash interrupts the run and you naively resume by
+re-merging shards that were <em>already</em> merged, you don't get the same answer —
+you get an <strong>over-count</strong>. Watch it happen:
+</p>
+<pre><code>python experiments\lesson08_exactly_once.py --mode doublecount --shards 100 --crash-after 40 --k 32</code></pre>
+<pre><code>truth for (0,1)   : 100
+naive resume (0,1): 132   OVER by 32      # exactly the 32 shards the snapshot already held</code></pre>
+<p>
+The snapshot saved the model after 32 shards — but recorded <em>nothing about which
+shards</em>. On resume, with no memory of progress, it re-merged all 100 on top of a
+model that already contained the first 32. Those 32 got counted twice.
+</p>
+
+<div class="key">
+<strong>This is the over-counting twin you were promised.</strong> Back in Checkpoint A
+you interleaved two bugs: Phase 1's offset-sharding <em>under</em>-counts (pairs never
+formed); this resume bug <em>over</em>-counts (counts added twice). Same family —
+"the aggregate is wrong" — opposite signs, totally different causes. A correct batch
+has to defend against <em>both</em>.
+</div>
+
+<h2>Two stores, two idempotency stories — kept separate</h2>
+<table>
+<tr><th>Store</th><th>Keyed by</th><th>Re-doing a unit…</th><th>Idempotent?</th></tr>
+<tr><td>Enrichment (Lesson 7)</td><td><code>movieId</code></td><td>overwrites the record</td><td><strong>yes</strong>, naturally</td></tr>
+<tr><td>Co-occurrence model</td><td>—</td><td>adds counts again</td><td><strong>no</strong> — needs machinery</td></tr>
+</table>
+<p>
+Because their idempotency stories differ, they get <em>different</em> resume
+mechanisms and stay separate artifacts. Enrichment resumes by skipping resolved
+movies; the model needs an explicit exactly-once design.
+</p>
+
+<h2>The fix: a ledger, committed atomically with the model</h2>
+<p>
+Keep, alongside the model, a <strong>ledger</strong>: the set of shard-ids already
+merged. Resume becomes a set-difference — process only
+<code>all_shards − ledger</code>. The shard-id is the <strong>idempotency
+token</strong>: a shard in the ledger is never merged again.
+</p>
+<pre><code>python experiments\lesson08_exactly_once.py --mode exactlyonce --shards 100 --crash-after 40 --k 32</code></pre>
+<pre><code>RUN 1: crashed after merging 40 shards; committed ledger has 32 shards
+RUN 2: resumed from 32 ledgered shards; re-did only the 68 not in the ledger
+exactly-once (0,1): 100   EXACT</code></pre>
+
+<h2>Why the snapshot must be atomic</h2>
+<p>
+The model and ledger must <strong>always agree</strong> — a ledger that says "shard 5
+merged" while the model lacks shard 5's counts is corruption. So they're written
+<em>together</em>, and published with an <strong>atomic rename</strong>: write a temp
+file, <code>fsync</code> it, then <code>os.replace()</code> it over the live snapshot.
+A crash leaves either the whole old snapshot or the whole new one — never a
+half-written hybrid.
+</p>
+<pre><code>tmp = path + ".tmp"
+write(tmp, model + ledger); fsync(tmp)
+os.replace(tmp, path)          # the COMMIT POINT — atomic on Windows and POSIX</code></pre>
+<pre><code>python experiments\lesson08_exactly_once.py --mode atomic</code></pre>
+<pre><code>non-atomic crash : the live file is now half-written
+  load now FAILS : JSONDecodeError — snapshot destroyed
+atomic crash     : died after writing temp, before rename
+  load still A   : intact, no half-write</code></pre>
+<p class="note">
+<strong>Writing straight into the live file is the bug.</strong> A crash midway
+truncates it — you lose not just this update but the <em>previous good snapshot</em>
+too. The temp-and-rename pattern means the live file is only ever swapped in one
+indivisible step, so it's always a complete, consistent snapshot. The rename is the
+commit; everything before it is provisional.<sup class="cite"><a href="#s1">1</a></sup>
+</p>
+
+<h2>Checkpoint cadence K</h2>
+<p>
+Snapshotting after <em>every</em> shard would rewrite the whole model constantly —
+wasteful. Snapshotting too rarely means a crash throws away lots of redone work. So
+snapshot every <strong>K shards</strong> (start K=32): a crash re-does at most the K
+shards merged since the last commit — and that's <em>safe</em>, because those shards
+aren't in the committed ledger, so re-merging them is correct, not double-counting.
+</p>
+<p>
+<strong>Tuning rule:</strong> pick K so (a) the worst-case rework (≤ K shards) is an
+acceptable slice of total runtime, and (b) checkpoint overhead stays small (aim &lt;
+~5%) relative to the cost of processing K shards. If shard sizes vary wildly, switch
+to a <strong>time-based</strong> cadence (snapshot every N minutes) so rework is
+bounded in <em>time</em>, not shard count. (ADR-0005.)
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">Why does a naive resume over-count the co-occurrence model but not the enrichment store?</p>
+<button data-correct>Model merges ADD counts (not idempotent), so re-merging a shard doubles it; the enrichment store overwrites by movieId (idempotent), so re-fetching changes nothing.</button>
+<button>The enrichment store is smaller, so errors are less visible there.</button>
+<button>The model is stored in memory and the enrichment store on disk, which prevents the bug.</button>
+<button>Both over-count equally; the lesson only shows one of them.</button>
+<p class="feedback" data-when-right>Exactly. Idempotency is the whole distinction: overwrite-by-key tolerates repeats; additive merge does not. That's why the two stores need different resume mechanisms and stay separate.</p>
+<p class="feedback" data-when-wrong>It's not about size, storage location, or symmetry. The enrichment store overwrites by key (idempotent — repeats are harmless); the model adds counts (not idempotent — repeats double). Only the additive one needs a ledger.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">What does writing the model and ledger together via temp + fsync + atomic rename guarantee?</p>
+<button data-correct>A crash leaves a complete old snapshot or a complete new one — never a model and ledger that disagree, so resume always sees a consistent commit.</button>
+<button>That the snapshot is written faster than a direct write.</button>
+<button>That no shard ever needs to be re-processed after a crash.</button>
+<button>That the model can be larger than memory.</button>
+<p class="feedback" data-when-right>Right. Atomicity is about consistency, not speed or zero-rework. The rename swaps in a whole valid snapshot in one step, so model and ledger are always in sync — a crash can never publish a half-merged state.</p>
+<p class="feedback" data-when-wrong>It's not about speed, memory size, or avoiding all rework (you still re-do up to K shards). The guarantee is consistency: the live snapshot is always a complete, agreeing (model + ledger) pair — never a half-written hybrid.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Re-run <code>--mode doublecount</code> with
+<code>--k 10</code> and <code>--k 50</code> — predict the "OVER by" number first (hint:
+what's it equal to?). Then: with exactly-once, run 2 re-did the shards merged-but-not-
+committed before the crash. What's the maximum number of shards a crash can ever force
+you to redo, and how does K control it? Bring me the relationship before Checkpoint D.
+</div>
+
+<hr>
+<p>
+Phase 4 is complete: failures are survivable, completeness is strict, and aggregation
+is exactly-once across crashes. Next is <strong>Checkpoint D</strong> — interleaving
+the <em>two</em> checkpoints (enrichment's keyed-upsert vs. the model's
+snapshot+ledger) — then Phase 5 handles the one crash we've been simulating with
+exceptions: a real <strong>Ctrl-C</strong>, drained gracefully.
+</p>
+
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><strong>Primary —</strong> <a href="https://docs.python.org/3/library/os.html#os.replace">os.replace</a> — atomic rename (replaces an existing destination atomically on Windows and POSIX); the commit point of the snapshot.</li>
+<li><a href="../reference/adr/0005-checkpoint-resume-atomic-snapshot.md">ADR-0005</a> — incremental merge + atomic (model+ledger) snapshot; shard-id idempotency token; cadence K and the time-based refinement.</li>
+<li><a href="https://docs.python.org/3/library/os.html#os.fsync">os.fsync</a> — forcing the temp file's bytes to disk before the rename.</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 4 · Lesson 8 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Checkpoint D → Phase 5 (graceful shutdown) 🧵⚡⚙</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

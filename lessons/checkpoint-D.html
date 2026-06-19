@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkpoint D — Phase 4 Interleave · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Checkpoint D · after Phase 4 · interleaving — no new material</p>
+<h1>Checkpoint D</h1>
+<p class="subtitle">Two checkpoints, two idempotency stories. Keep them apart, and you understand resume.</p>
+
+<p>
+Phase 4 gave the pipeline <em>two</em> separate resumable stores: the
+<strong>enrichment store</strong> (Lesson 7) and the <strong>co-occurrence model +
+ledger snapshot</strong> (Lesson 8). They both "survive a crash," which tempts you to
+treat them as one mechanism. They are not — they resume differently because their data
+has different <strong>idempotency</strong>. This checkpoint interleaves them so the
+distinction sticks. Retrieve before you peek.
+</p>
+
+<h2>Tell the two checkpoints apart</h2>
+
+<div class="quiz" data-quiz>
+<p class="q">Re-processing one unit after a crash: what happens in each store?</p>
+<button data-correct>Enrichment overwrites the movie's record (idempotent — no change); the model adds the shard's counts again (not idempotent — doubles them).</button>
+<button>Both simply overwrite, so re-processing is harmless in either store.</button>
+<button>Both add, so re-processing double-counts in either store.</button>
+<button>Enrichment adds and the model overwrites — the opposite pairing.</button>
+<p class="feedback" data-when-right>Right. Overwrite-by-key tolerates repeats; additive merge does not. That single difference is why the two stores need different resume machinery.</p>
+<p class="feedback" data-when-wrong>They behave oppositely. Enrichment is keyed by movieId and overwrites (idempotent); the model merges by addition (not idempotent). Re-doing a movie is free; re-doing a shard double-counts.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">How does each store resume — what does it use to know what's already done?</p>
+<button data-correct>Enrichment skips movies already in a RESOLVED state; the model re-processes all_shards minus the shard-ids in its ledger.</button>
+<button>Both replay a write-ahead log from the last fsync.</button>
+<button>Both re-run everything from scratch and rely on overwrite to fix it.</button>
+<button>Enrichment uses the ledger; the model uses the resolved-state set.</button>
+<p class="feedback" data-when-right>Exactly. Enrichment's "done" marker is a per-movie resolved state; the model's is a ledger of merged shard-ids. Same goal (skip completed work), different token, because the data differs.</p>
+<p class="feedback" data-when-wrong>Neither uses a WAL, and "re-run everything" only works for the idempotent store. Enrichment skips resolved movies; the model uses its ledger (all_shards − ledger). You've got the two tokens swapped in the last option.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">The model needs an <em>atomic</em> (model + ledger) snapshot. Why must enrichment's resume not need that same machinery?</p>
+<button data-correct>Because re-fetching a movie is idempotent, a half-written enrichment record is simply re-fetched and overwritten — there's no additive state that a crash could corrupt into a wrong count.</button>
+<button>Because the enrichment store is never written during the run.</button>
+<button>Because enrichment is smaller and fits in memory, so crashes can't affect it.</button>
+<button>It does need it — both stores use the exact same atomic snapshot.</button>
+<p class="feedback" data-when-right>Right. Idempotency buys forgiveness: a partial or repeated enrichment write self-heals on the next fetch. The model can't self-heal a double-add, so it needs the atomic model+ledger commit.</p>
+<p class="feedback" data-when-wrong>Enrichment is written throughout the run and its size is irrelevant. The reason it needs less ceremony is idempotency: a re-fetch overwrites cleanly, so there's no additive corruption to guard against — unlike the model.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">With checkpoint cadence K and a crash, what's the most shards you ever re-merge — and why is that re-merge safe?</p>
+<button data-correct>At most K — the shards merged since the last committed snapshot — and it's safe because those shards aren't in the committed ledger, so re-merging them is correct, not double-counting.</button>
+<button>All shards processed so far, because the ledger is rebuilt from scratch.</button>
+<button>Exactly K every time, regardless of when the crash happens.</button>
+<button>Zero — the snapshot after every shard guarantees no rework.</button>
+<p class="feedback" data-when-right>Exactly. Uncommitted merges (≤ K) were never recorded in the ledger, so redoing them produces the right counts. K trades rework-on-crash against checkpoint overhead.</p>
+<p class="feedback" data-when-wrong>It's at most K (it can be fewer, depending on timing), not all-so-far and not exactly K. And it's safe precisely because those uncommitted shards aren't in the ledger — re-merging them is correct.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Across the whole project you've now met three aggregation bugs. Match the direction:</p>
+<button data-correct>Offset-sharding under-counts; the threaded shared-counter race under-counts (lost updates); naive resume over-counts (double-merge).</button>
+<button>All three over-count, via different mechanisms.</button>
+<button>Offset-sharding over-counts; the race over-counts; resume under-counts.</button>
+<button>All three under-count, via different mechanisms.</button>
+<p class="feedback" data-when-right>Right. Two under-counts (pairs never formed; updates lost) and one over-count (counts added twice). Different causes, different signs — and each has its own dedicated defense.</p>
+<p class="feedback" data-when-wrong>They don't all go the same way. Offset-sharding and the race both lose counts (under), while naive resume adds them twice (over). Three bugs, two directions.</p>
+</div>
+
+<h2>The shape of resilience</h2>
+<p>
+Phase 4 in one line: <strong>match the recovery mechanism to the data's
+idempotency.</strong> Idempotent data (enrichment, keyed by movieId) resumes by
+skipping resolved units — cheap, forgiving. Non-idempotent data (the additive model)
+needs a ledger and an atomic commit so a crash can never publish a half-merged,
+double-counted state. Same word, "resume"; two genuinely different jobs.
+</p>
+
+<div class="ask">
+<strong>Say it out loud (the real checkpoint).</strong> Without looking, describe the two
+Phase-4 checkpoints: for each, name (1) what one unit is, (2) whether re-doing it is
+idempotent and why, and (3) the marker it uses to skip completed work. Then state, in
+one sentence, the rule that decides whether a store needs an atomic snapshot at all. If
+your two descriptions sound interchangeable, that's the blur to fix before Phase 5.
+</div>
+
+<hr>
+<div class="lesson-nav">
+<span>Checkpoint D · between Phase 4 and Phase 5</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Phase 5 — graceful shutdown (real Ctrl-C) 🧵⚡⚙</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

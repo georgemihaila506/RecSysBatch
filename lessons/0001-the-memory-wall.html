@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 1 — The Memory Wall · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 0 · Lesson 1 · foundation</p>
+<h1>The Memory Wall</h1>
+<p class="subtitle">Before any thread, process, or coroutine — feel why this batch can't just load the file.</p>
+
+<p>
+You already know I/O-bound from CPU-bound, the GIL, and that <em>"faster is a
+measurement, not an assumption."</em> This project's first lesson isn't about speed
+at all. It's about a harder constraint that decides the <em>shape</em> of everything
+after it: <strong>memory</strong>. The whole pipeline exists to keep memory
+<em>flat</em> while the input grows. So the honest first move is to build the wall on
+purpose and stand in front of it.
+</p>
+
+<h2>The overnight-batch problem</h2>
+<p>
+A nightly job reads a large file of historical activity — MovieLens ratings — and
+rebuilds a recommendation model. "Large" here means <strong>~1&nbsp;GB or more on a
+normal laptop</strong>. The job runs to completion, unattended, and must not fall over
+because the input grew. RSSDispatcher was a quick one-shot; this is the harder sequel:
+<strong>bounded memory, run reliably for a long time.</strong>
+</p>
+<p>
+The naive instinct — "load the file, then process it" — is exactly the bug. It ties
+your peak memory to the size of the input. A file that fits today won't next quarter,
+and the failure is ugly: thrashing, swap, or a hard <code>MemoryError</code> at 3&nbsp;a.m.
+</p>
+
+<h2>Get the data</h2>
+<p>
+We use a <strong>real</strong> dataset, not a toy: <strong>MovieLens 32M</strong> —
+32,000,204 ratings, <code>ratings.csv</code> ≈ 900&nbsp;MB, columns
+<code>userId,movieId,rating,timestamp</code>.<sup class="cite"><a href="#s1">1</a></sup>
+If 32M is too heavy to start, the 25M set is a smaller drop-in.<sup class="cite"><a href="#s2">2</a></sup>
+</p>
+<pre><code># PowerShell, from the project root
+Invoke-WebRequest -Uri "https://files.grouplens.org/datasets/movielens/ml-32m.zip" -OutFile "ml-32m.zip"
+Expand-Archive ml-32m.zip -DestinationPath data\raw
+# you now have data\raw\ml-32m\ratings.csv  (~900 MB)</code></pre>
+
+<h2>Build the wall</h2>
+<p>
+The naive load is one line. It pulls the entire file into a single DataFrame:
+</p>
+<pre><code>import pandas as pd
+df = pd.read_csv("data/raw/ml-32m/ratings.csv")   # the whole thing, in RAM
+print(df["rating"].mean())</code></pre>
+<p>
+That works… until it doesn't. But "it used N&nbsp;GB" told you nothing on its own —
+you have to <em>measure</em>, and you have to measure the <strong>peak</strong>, which
+happens <em>mid-parse</em>, not after. The experiment script does exactly that with a
+background memory poller:
+</p>
+<pre><code># measurement-only dep: pip install psutil  (NOT a pipeline dependency)
+python experiments/lesson01_memory_wall.py data/raw/ml-32m/ratings.csv</code></pre>
+<p>Then <strong>sweep the input</strong> and watch the peak track it:</p>
+<pre><code>python experiments\lesson01_memory_wall.py data\raw\ml-32m\ratings.csv --rows 4000000
+python experiments\lesson01_memory_wall.py data\raw\ml-32m\ratings.csv --rows 8000000
+python experiments\lesson01_memory_wall.py data\raw\ml-32m\ratings.csv --rows 16000000
+python experiments\lesson01_memory_wall.py data\raw\ml-32m\ratings.csv            # all 32M</code></pre>
+
+<p class="note">
+<strong>What you're looking for is a line, not a number.</strong> Peak memory plotted
+against rows is roughly a straight line through the origin: double the input, double the
+peak. A 900&nbsp;MB CSV typically balloons to several GB live — the on-disk text is
+compact; the parsed <code>int64</code>/<code>float64</code> columns, plus pandas'
+transient parse buffers, are not. Your laptop's RAM is a fixed ceiling. Two lines that
+cross = the wall, and the input side keeps climbing.
+</p>
+
+<p>
+The mission even asks us to <em>replicate shards to exceed 1&nbsp;GB</em> and mimic
+"many files."<sup class="cite"><a href="#s1">1</a></sup> Do that and the naive loader's
+peak climbs right along with it. That's the trap stated as a measurement.
+</p>
+
+<div class="key">
+<strong>The one idea of Phase 0.</strong> If peak memory is a function of input size,
+you don't have a batch pipeline — you have a time bomb with a size fuse. Every later
+decision (streaming reads, capped pairs, a sparse model, checkpoints) exists to break
+that function so peak memory becomes <em>flat</em> and bounded, independent of how big
+the input gets.
+</div>
+
+<h2>Why this comes before any concurrency</h2>
+<p>
+It's tempting to reach for threads or processes first — "make it faster." But parallelism
+multiplies memory: <em>N</em> workers each holding a chunk is <em>N</em>× the footprint.
+If you haven't bounded a <em>single</em> stream's memory, adding workers makes the wall
+arrive <em>sooner</em>, not later. Bounded memory is the foundation; concurrency is built
+on top of it. That's why this is Phase 0 with no concurrency model attached — it's the
+motivating pain, not a solution yet.
+</p>
+
+<h2>What Phase 1 does about it</h2>
+<p>
+Next phase replaces "load the file" with "<strong>stream the file in chunks</strong>"
+(<code>read_csv(chunksize=...)</code>)<sup class="cite"><a href="#s3">3</a></sup> and partitions the data by user so that
+aggregation stays correct — at <em>flat</em> memory. You'll re-run this same measurement
+and see the line go horizontal. Hold onto today's numbers; they're your baseline.
+See the <a href="../reference/architecture.md">architecture overview</a> for where this
+sits, and the <a href="../reference/glossary.md">glossary</a> for terms.
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">You double the input file and the naive loader's peak memory roughly doubles. What does that tell you?</p>
+<button data-correct>Peak memory is a function of input size — there's no fixed ceiling, so it will eventually exceed RAM.</button>
+<button>The loader is slow and needs threads to speed it up.</button>
+<button>pandas is the wrong library and should be replaced.</button>
+<p class="feedback" data-when-right>Exactly. The failure mode is structural, not a speed or library problem: memory scales with input. Phase 1 breaks that function so peak memory goes flat.</p>
+<p class="feedback" data-when-wrong>Speed and library choice aren't the issue here. Notice the <em>shape</em>: peak rises with input size. That linear relationship is the wall — it's about memory scaling, not throughput.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Why measure peak memory with a background poller instead of reading it once after <code>read_csv</code> returns?</p>
+<button data-correct>Peak happens mid-parse — transient buffers inflate memory during loading, then drop — so a post-load reading undersells the true peak.</button>
+<button>Polling is faster than a single reading.</button>
+<button>A single reading is impossible to take in Python.</button>
+<p class="feedback" data-when-right>Right. The dangerous moment is <em>during</em> the parse, when pandas holds temporary buffers plus the emerging columns. Sampling continuously catches that spike; a single after-the-fact reading misses it.</p>
+<p class="feedback" data-when-wrong>It's not about speed or feasibility — a single reading is easy to take. The problem is <em>when</em> the peak occurs: mid-parse. You have to be watching then to catch it.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run the sweep and bring me your four numbers (4M / 8M / 16M / all rows). Tell me: is the line straight? Where would it cross your machine's RAM? And — before Phase 1 — what's <em>your</em> guess for how a chunked reader keeps peak flat? We'll check your prediction against the measurement.
+</div>
+
+<hr>
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><a href="https://files.grouplens.org/datasets/movielens/ml-32m-README.html">MovieLens 32M README</a> — GroupLens. 32,000,204 ratings; <code>ratings.csv</code> schema and scale.</li>
+<li id="s2"><a href="https://files.grouplens.org/datasets/movielens/ml-25m-README.html">MovieLens 25M README</a> — GroupLens. Smaller drop-in alternative.</li>
+<li id="s3"><a href="https://pandas.pydata.org/docs/user_guide/scale.html">pandas — Scaling to large datasets</a> — the fix this lesson motivates: chunking, "load less data," and out-of-core aggregation. (Lesson 2 builds on it.)</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 0 · Lesson 1 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Phase 1 — bounded-memory streaming 🧵</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

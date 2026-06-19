@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkpoint C — Phase 3 Retrieval · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Checkpoint C · after Phase 3 · retrieval — no new material</p>
+<h1>Checkpoint C</h1>
+<p class="subtitle">Three bounding knobs that look alike and aren't. Pull each apart from memory before Phase 4 leans on all of them.</p>
+
+<p>
+Phase 3 handed you three controls that all "limit" something — a
+<strong>Semaphore</strong>, a <strong>bounded queue</strong>, and (named but not yet
+built) a <strong>rate limit</strong>. They're easy to blur into "the throttling
+stuff." This checkpoint forces them apart. Answer from memory; the discrimination is
+the whole exercise.
+</p>
+
+<h2>Retrieve</h2>
+
+<div class="quiz" data-quiz>
+<p class="q">What does an <code>asyncio.Semaphore(N)</code> in the enrichment stage actually bound?</p>
+<button data-correct>The number of requests in flight at once — protecting sockets/file descriptors and your API quota from thousands of simultaneous calls.</button>
+<button>The total number of requests made over the whole run.</button>
+<button>Shared-variable access between coroutines, like a threading lock prevents a race.</button>
+<p class="feedback" data-when-right>Right. It's a concurrency cap: at most N coroutines hold it, the rest wait at <code>async with sem</code>. It's not a lock (single-threaded coroutines don't race on a variable the way threads do) and not a total budget.</p>
+<p class="feedback" data-when-wrong>It bounds how many are happening <em>simultaneously</em>, not the total, and not variable access. At most N coroutines pass <code>async with sem</code> at a time; the rest block until a slot frees.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">A bounded queue sits full for most of the run. What is that fullness telling you?</p>
+<button data-correct>The consumer is the bottleneck — the queue is full because the producer outpaces it, so <code>put()</code> blocks and pushes back upstream.</button>
+<button>The producer is too slow and the consumer is starved.</button>
+<button>The queue capacity K is set too low and is losing items.</button>
+<p class="feedback" data-when-right>Exactly. Full = downstream can't keep up, so the producer is throttled by blocking on <code>put()</code>. (Empty would mean the opposite — consumer starved.) Nothing is lost; the producer just waits.</p>
+<p class="feedback" data-when-wrong>Full means the <em>consumer</em> can't drain fast enough, not that the producer is slow. And a bounded queue never loses items — it blocks <code>put()</code> instead. Empty, not full, is the starved-consumer signal.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">The API allows 40 requests/second. You set <code>Semaphore(40)</code>. Are you safely under the limit?</p>
+<button data-correct>No — a Semaphore caps concurrency, not rate. With 40 in flight each taking ~10ms, you'd fire ~4,000/second. Rate needs a separate control.</button>
+<button>Yes — 40 concurrent equals 40 per second by definition.</button>
+<button>Yes, as long as the bounded queue's K is also 40.</button>
+<p class="feedback" data-when-right>Correct, and this is the trap. Concurrency and rate are different quantities: rate = concurrency ÷ latency. Staying under 40/s needs a token bucket or minimum spacing — a third knob, coming in Phase 4.</p>
+<p class="feedback" data-when-wrong>Concurrency ≠ rate. 40 in flight at ~10ms each is ~4,000/second, way over. The queue's K doesn't fix it either. You need a dedicated rate limiter (token bucket / spacing).</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">In the backpressure run, bounded and unbounded finished in the same wall time. Why did the bounded queue cost no throughput?</p>
+<button data-correct>The slow stage was the bottleneck either way, so the producer's extra speed was useless — bounding it just replaced a memory balloon with harmless waiting.</button>
+<button>The bounded queue used a faster internal data structure.</button>
+<button>It didn't — bounded was slower, and that's the price of saving memory.</button>
+<p class="feedback" data-when-right>Right. Throughput was always capped by the enricher. Backpressure converted the reader's wasted speed (and a 2,000-item buffer) into idle waiting — flat memory, same total time.</p>
+<p class="feedback" data-when-wrong>Same wall time both runs — bounded was not slower. The enricher set the pace regardless, so throttling the reader cost nothing real; it only removed the memory balloon.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Why is asyncio the right model for enrichment when threads were right for reading shards?</p>
+<button data-correct>Network waits are awaitable, so one event loop overlaps thousands of cheap coroutines; disk reads aren't truly async in the stdlib, so those needed threads.</button>
+<button>asyncio uses all CPU cores, escaping the GIL, while threads cannot.</button>
+<button>Threads can't perform network requests, only file reads.</button>
+<p class="feedback" data-when-right>Exactly. It's not about cores — asyncio is single-threaded. It wins on network I/O because awaits yield the loop cheaply at huge scale; disk I/O lacks stdlib async, so reading shards stayed on threads.</p>
+<p class="feedback" data-when-wrong>asyncio doesn't use extra cores (it's one thread), and threads can do network I/O. The real split: network waits are awaitable (cheap at scale on one loop); stdlib disk reads aren't, so they used threads.</p>
+</div>
+
+<h2>The shape so far</h2>
+<p>
+Three phases, three models, each on honest work: <strong>threads</strong> overlap
+disk-read waits, <strong>processes</strong> escape the GIL for CPU pair-counting,
+<strong>asyncio</strong> overlaps network waits and conducts the whole pipeline. The
+bounding knobs — Semaphore (concurrency), queue (buffering/backpressure), and soon
+rate — are what keep all of it inside fixed memory and within a real API's rules.
+</p>
+
+<div class="ask">
+<strong>Say it out loud (the real checkpoint).</strong> Without looking, define the three
+knobs — Semaphore, bounded queue, rate limit — in one sentence each, and give the
+distinct failure that each one prevents. If two of your sentences sound the same,
+that's the blur this checkpoint exists to dissolve. Phase 4 will hand you the rate
+limiter and assume you already hold the other two.
+</div>
+
+<hr>
+<div class="lesson-nav">
+<span>Checkpoint C · between Phase 3 and Phase 4</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Phase 4 — retries, strictness &amp; exactly-once resume ⚡⚙</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

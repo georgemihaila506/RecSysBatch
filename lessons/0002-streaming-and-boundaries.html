@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 2 — Streaming &amp; the Boundary Problem · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 1 · Lesson 2 · 🧵 bounded-memory streaming</p>
+<h1>Streaming &amp; the Boundary Problem</h1>
+<p class="subtitle">One parameter flattens the memory line. Then a quieter bug appears at the seams between chunks.</p>
+
+<p>
+In Lesson 1 you measured the wall: peak memory rose <strong>~31 bytes per row</strong>,
+a straight line that walks into your RAM. This lesson breaks that line — and then
+introduces the first <em>correctness</em> trap of the project, the kind that doesn't
+crash but quietly gives you a wrong answer.
+</p>
+
+<h2>The fix is one parameter</h2>
+<p>
+<code>pandas.read_csv</code> with <code>chunksize=N</code> doesn't return a DataFrame —
+it returns an <strong>iterator</strong> that yields DataFrames of <em>N</em> rows at a
+time.<sup class="cite"><a href="#s1">1</a></sup> You hold one chunk, process it, let it
+go, and pull the next. The file can be 900&nbsp;MB or 9&nbsp;GB; your live footprint is
+just one chunk plus your running totals.
+</p>
+<pre><code>total, count = 0.0, 0
+for chunk in pd.read_csv("ratings.csv", chunksize=500_000):
+    total += chunk["rating"].sum()   # fold each chunk into a running total
+    count += len(chunk)
+mean = total / count                  # never held the whole file</code></pre>
+
+<h2>Re-measure — the line goes flat</h2>
+<pre><code>python experiments/lesson02_streaming.py data/raw/ml-32m/ratings.csv --mode peak
+# then sweep the chunk size, NOT the row count:
+python experiments\lesson02_streaming.py data\raw\ml-32m\ratings.csv --mode peak --chunksize 100000
+python experiments\lesson02_streaming.py data\raw\ml-32m\ratings.csv --mode peak --chunksize 2000000</code></pre>
+<p>
+Last lesson, peak tracked <em>total rows</em>. Now peak tracks <em>chunk size</em> — and
+total rows barely move it at all. You've changed what the memory is a function of: from
+"how big is the input" (unbounded) to "how big is one chunk" (a knob <em>you</em> set).
+</p>
+
+<div class="key">
+<strong>Bounded memory, achieved.</strong> Processing the whole 32M rows now costs about
+what processing 500k rows costs. That's the definition of a batch pipeline: peak memory
+is <em>flat</em> and independent of input size. Everything from here builds on this floor.
+</div>
+
+<h2>The new trap: work that spans a boundary</h2>
+<p>
+A global sum doesn't care where chunks split — addition is associative, so folding chunk
+by chunk gives the same total. But this project doesn't want a global sum. It wants to
+process the data <strong>per user</strong> (a user's ratings become the item pairs that
+feed co-occurrence later). And <em>users don't respect chunk boundaries.</em>
+</p>
+<p>
+This is a known sharp edge, not a quirk of our pipeline: the official pandas guide
+warns that operations like <code>groupby()</code> are <em>much harder to do chunkwise</em>
+than an associative fold.<sup class="cite"><a href="#s2">2</a></sup> Here's why. MovieLens
+is sorted by <code>userId</code>, so each user's rows are contiguous — but a user can
+begin near the end of one chunk and finish at the start of the next:
+</p>
+<pre><code>            chunk k                    chunk k+1
+   ... | u17 u17 u18 u18 u18 |   | u18 u18 u19 u19 ... |
+                       └──────────────┘
+                    user 18 straddles the seam</code></pre>
+<p>
+Now watch the naive instinct fail. "Stream the file, <code>groupby('userId')</code> each
+chunk, process each group as a user":
+</p>
+<pre><code># BUG — each chunk treated as self-contained
+for chunk in pd.read_csv("ratings.csv", chunksize=N):
+    for uid, grp in chunk.groupby("userId"):
+        process_user(uid, grp)   # user 18 arrives TWICE, each time PARTIAL</code></pre>
+<p>
+User 18 gets handed to <code>process_user</code> twice — once with their first 3 ratings,
+once with their last 2 — and <em>never</em> as their true 5-rating self. No exception. No
+warning. Just a user silently torn in half at every chunk seam.
+</p>
+
+<p class="note">
+<strong>The bug scales the wrong way.</strong> Smaller chunks save memory but create
+<em>more</em> boundaries — so more split users. The two things you want (low memory,
+correct per-user work) appear to fight. They don't, once you carry over.
+</p>
+
+<h2>Boundary carry-over</h2>
+<p>
+The fix: at each chunk's tail, the last user might be incomplete, so <strong>hold their
+rows back</strong> and prepend them to the next chunk before processing. Emit only the
+users you <em>know</em> are complete. At end-of-file, the final held-back user is, by
+definition, done.
+</p>
+<pre><code>carry = None
+for chunk in pd.read_csv("ratings.csv", chunksize=N):
+    if carry is not None:
+        chunk = pd.concat([carry, chunk], ignore_index=True)
+    last = chunk["userId"].iloc[-1]
+    is_last   = chunk["userId"] == last
+    carry     = chunk[is_last]      # maybe still incomplete -> carry forward
+    complete  = chunk[~is_last]
+    for uid, grp in complete.groupby("userId", sort=False):
+        process_user(uid, grp)      # each user, exactly once, whole
+# EOF: the carried user is complete
+for uid, grp in carry.groupby("userId", sort=False):
+    process_user(uid, grp)</code></pre>
+<p>
+Memory stays bounded — you hold one chunk plus, at worst, one user's rows. See it with
+your own data:
+</p>
+<pre><code>python experiments\lesson02_streaming.py data\raw\ml-32m\ratings.csv --mode carryover --rows 2000000</code></pre>
+<p>
+The script counts how many users the naive version splits versus carry-over (which emits
+each user exactly once). Shrink <code>--chunksize</code> and watch the naive split count
+climb while carry-over stays correct.
+</p>
+
+<h2>The assumption hiding underneath</h2>
+<p>
+Carry-over only works because the file is <strong>sorted by user</strong> — that's what
+makes "the last user might continue, everyone before them is done" true. That contiguity
+is an <em>assumption</em>, and unguarded assumptions are exactly how silent-wrongness
+sneaks back in. Lesson 3 turns it into a loud, checked invariant (the <strong>monotonicity
+guard</strong>) and shows the related disaster — offset-sharding that scatters a user
+across files and <em>silently under-counts</em>. This is the read side of
+<a href="../reference/adr/0004-partition-by-user-range-shard.md">ADR-0004</a>.
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">Streaming a global <em>mean rating</em> chunk-by-chunk needs no carry-over, but streaming <em>per-user</em> work does. Why the difference?</p>
+<button data-correct>A global sum is associative — chunk splits don't change the total — but a user's identity spans the split, so per-user grouping must reunite their rows.</button>
+<button>The mean uses floats and grouping uses ints, which behave differently across chunks.</button>
+<button>groupby is slower than sum, so it needs help at boundaries.</button>
+<p class="feedback" data-when-right>Exactly. Where you cut the stream is irrelevant to an associative fold like a sum/count. It's very relevant to anything keyed on an entity that can straddle the cut — there you must carry over so each entity is processed whole, once.</p>
+<p class="feedback" data-when-wrong>It isn't about dtypes or speed. It's about <em>associativity</em>: a sum doesn't care where you split, but a per-user operation does, because a user's rows can fall on both sides of the seam.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">You shrink the chunk size to use less memory. What happens to the naive (no carry-over) per-user bug?</p>
+<button data-correct>It gets worse — more chunks means more boundaries, so more users are split and silently mis-counted.</button>
+<button>It goes away — smaller chunks are less likely to contain a boundary.</button>
+<button>Nothing changes — chunk size doesn't affect correctness.</button>
+<p class="feedback" data-when-right>Right, and that's the nasty part: the memory-saving move makes the correctness bug <em>more</em> frequent. The two goals only stop fighting once carry-over makes correctness independent of chunk size.</p>
+<p class="feedback" data-when-wrong>Think about where the bug comes from: chunk <em>boundaries</em>. Smaller chunks create more boundaries, not fewer — so naive splitting happens more often, not less.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run <code>--mode peak</code> at chunksize 100k, 500k, 2M and confirm peak tracks chunk size, not total rows — bring the numbers next to Lesson 1's line. Then run <code>--mode carryover</code> and tell me: how many users does the naive version split, and what happens to that count when you halve the chunk size? Predict it first.
+</div>
+
+<hr>
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><a href="https://pandas.pydata.org/docs/reference/api/pandas.read_csv.html">pandas <code>read_csv</code></a> — the <code>chunksize</code> parameter returns a <code>TextFileReader</code> iterator of DataFrames.</li>
+<li id="s2"><strong>Primary —</strong> <a href="https://pandas.pydata.org/docs/user_guide/scale.html">pandas — Scaling to large datasets</a>. Chunking for bounded memory, and the explicit note that <code>groupby()</code> is hard to do chunkwise (exactly the boundary problem carry-over solves).</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 1 · Lesson 2 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Lesson 3 — range-sharding &amp; the monotonicity guard 🧵</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

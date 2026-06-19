@@ -1,0 +1,24 @@
+# Dataset & generated artifacts (never commit data)
+data/
+ml-32m.zip
+ml-32m/
+*.tmp
+
+# Model / store snapshots
+model_snapshot.json
+movies_enriched.json
+_lesson*_store.json
+_lesson*_snapshot.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local tooling / editor
+.claude/
+.vscode/
+.idea/
+.DS_Store

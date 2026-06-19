@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 7 — Retries, Strictness &amp; the Incremental Store · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 4 · Lesson 7 · ⚡⚙ production resilience</p>
+<h1>Retries, Strictness &amp; the Incremental Store</h1>
+<p class="subtitle">A real API over 87k movies will fail thousands of times a night. Decide — in advance — exactly what each failure means.</p>
+
+<p>
+Your enrichment stage now works. Now make it <strong>survivable</strong>. Over ~87k
+movies, a real API <em>will</em> time out, answer <code>429 Too Many Requests</code>,
+throw <code>5xx</code>, and return <code>404</code> for dead IDs. The amateur move is
+to handle failures ad hoc as they appear. The professional move is to define a tiny
+<strong>state machine</strong> up front, so every failure has a predetermined meaning.
+</p>
+
+<h2>The per-movie state machine</h2>
+<pre><code>                    ┌──────────────► enriched-ok          (success: resolved)
+   unknown ─────────┤
+                    ├──────────────► terminal-absent      (404: resolved, never retried)
+                    │
+                    └─ transient ──► [retry ×5] ──► unresolved-after-retries  (BLOCKS build)
+</code></pre>
+<p>
+Every movie starts <code>unknown</code> and must reach a <strong>terminal</strong>
+state. The whole design hinges on one classification:
+</p>
+
+<table>
+<tr><th>Failure</th><th>Class</th><th>Action</th></tr>
+<tr><td>429, timeout, 5xx, reset</td><td><strong>transient</strong></td><td>retry, bounded (5×, backoff)</td></tr>
+<tr><td>404 / dead mapping</td><td><strong>terminal</strong></td><td>record <code>terminal-absent</code>, <em>never</em> retry</td></tr>
+</table>
+<p>
+The 404 distinction is the subtle one. A dead movie ID will <em>never</em> succeed —
+retrying it 5 times wastes effort and, if you treated "not enriched" as "must keep
+trying," would <strong>block your batch forever</strong>. So a 404 is a <em>resolved</em>
+outcome ("confirmed: no data"), not a failure to keep fighting.
+</p>
+
+<h2>Bounded retries with backoff &amp; jitter</h2>
+<p>
+Transient failures get retried — but <strong>bounded</strong> (5 attempts), because
+this is an <em>overnight</em> job: "retry until it works" could run into the
+afternoon. Between attempts, wait with <strong>exponential backoff</strong> (0.05s,
+0.1s, 0.2s, …) so you don't hammer a struggling API, plus <strong>jitter</strong>
+(randomize each delay) so thousands of coroutines that failed together don't all
+retry at the same instant — a synchronized retry spike that re-DDoSes the
+API.<sup class="cite"><a href="#s1">1</a></sup>
+</p>
+<pre><code>delay = min(cap, base * 2 ** (attempt - 1)) * (0.5 + random())   # backoff + full jitter
+await asyncio.sleep(delay)</code></pre>
+<pre><code>python experiments\lesson07_resilience.py --mode retries --count 500</code></pre>
+<pre><code>transient_p: 0.25   enriched-ok: 475   terminal-absent: 25   unresolved: 0
+avg attempts/movie: 1.31      # a 25% failure rate, fully absorbed by retries</code></pre>
+
+<h2>Strict completeness — on resolution, not enrichment</h2>
+<p>
+May the recommender build on <em>partial</em> enrichment? <strong>No.</strong> Every
+movie must be <em>resolved</em> first — but "resolved" means terminal, which is
+<code>enriched-ok</code> <strong>or</strong> <code>terminal-absent</code>. A
+permanently-dead 404 doesn't block the build (it's resolved); only a movie still
+stuck in <code>unresolved-after-retries</code> does.
+</p>
+<p>
+If any movie is unresolved when retries are exhausted, the batch
+<strong>aborts with a non-zero exit code and writes no recommendations</strong>:
+</p>
+<pre><code>python experiments\lesson07_resilience.py --mode strict --count 200
+# STRICT ABORT (exit 1): 3 movie(s) unresolved after retries ...
+# store persisted with 197/200 resolved — NO recommendations written.</code></pre>
+
+<div class="key">
+<strong>Why throw away 197 good movies over 3 bad ones?</strong> Because this feeds a
+recommender, and for an overnight job the worst outcome is <em>silent wrongness</em>:
+"it's 9&nbsp;a.m. and the recommendations are subtly off because 3 movies are missing"
+is far worse than "it's 9&nbsp;a.m., the job failed loudly, and yesterday's model is
+still serving." Strict completeness refuses to ship a model built on a hole. Loud
+failure preserves the last-known-good. (ADR-0002.)
+</div>
+
+<h2>The incremental store = state + checkpoint</h2>
+<p>
+Notice the abort <em>persisted the store</em>. That store
+(<code>movies_enriched</code> — parquet/SQLite in production; JSON here) is a
+first-class artifact doing triple duty: it's the <strong>incremental state</strong>
+(cold run = all 87k; warm run = only new movies), the <strong>resume
+checkpoint</strong>, and the per-movie state machine itself. So resume is automatic —
+it skips everything already resolved and retries only the stragglers:
+</p>
+<pre><code>python experiments\lesson07_resilience.py --mode incremental --count 200</code></pre>
+<pre><code>RUN 1: attempts=265  resolved=197/200  unresolved=3 -> ABORT
+RUN 2: attempts=3    resolved=200/200 -> OK      # API healed; only 3 retried, not 200</code></pre>
+<p>
+Run 2 did <strong>3</strong> attempts, not 200. The work from run 1 wasn't lost —
+only its <em>output</em> was withheld. That's the payoff of treating the store as
+state rather than a hidden cache.
+</p>
+
+<h2>The third knob: a rate limiter ⏱</h2>
+<p>
+Back in Checkpoint C you proved a <code>Semaphore</code> bounds <em>concurrency</em>,
+not <em>rate</em>. Here's the missing knob. A rate limiter spaces acquisitions at
+least <code>1/rate</code> apart, so even with 50 coroutines in flight you stay under,
+say, 50 requests/second:
+</p>
+<pre><code>python experiments\lesson07_resilience.py --mode ratelimit --count 100 --rate 50
+# concurrency: 50   achieved rate: 50.2 req/s  (target <= 50)</code></pre>
+<p class="note">
+<strong>Three independent knobs, now all in hand:</strong> the <strong>Semaphore</strong>
+caps in-flight requests, the <strong>bounded queue</strong> caps buffered work
+(backpressure), and the <strong>rate limiter</strong> caps requests per second. A
+well-behaved client against a real API usually needs all three at once.
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">Why is a 404 treated as <em>resolved</em> and never retried, while a timeout is retried?</p>
+<button data-correct>A 404 is terminal — the movie will never appear, so retrying is futile and would block the batch forever; a timeout is transient and likely succeeds on a later attempt.</button>
+<button>A 404 is more severe than a timeout, so the batch gives up on the whole run immediately.</button>
+<button>404s are retried too, just with a longer backoff than timeouts.</button>
+<p class="feedback" data-when-right>Right. Classification by <em>permanence</em>, not severity: a dead ID is a settled fact (resolved as absent), so retrying wastes effort and, if it blocked the build, would hang forever. Transient errors are worth another attempt.</p>
+<p class="feedback" data-when-wrong>It's not about severity, and 404s aren't retried at all. A 404 is permanent — the data will never exist — so it's recorded as resolved-absent. Retrying it forever would block the batch; a transient timeout, by contrast, may succeed next time.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">3 of 200 movies stay unresolved after retries. Why abort the whole run and write nothing, instead of shipping the 197?</p>
+<button data-correct>For an overnight recommender, a model silently built on a hole is worse than a loud failure that leaves yesterday's good model serving — and the store persists, so resume retries only the 3.</button>
+<button>Because 197 movies isn't enough data to build any recommendations.</button>
+<button>Because the 3 failures corrupt the other 197 enrichment records.</button>
+<p class="feedback" data-when-right>Exactly. Strict completeness trades a wasted run's output for never shipping subtly-wrong recommendations. The work isn't lost (the store keeps all 197); resume is cheap. Loud-and-fail beats silent-and-wrong.</p>
+<p class="feedback" data-when-wrong>197 is plenty of data, and the failures don't corrupt other records. The reason is about <em>silent wrongness</em>: an overnight model built on missing movies is worse than failing loudly and keeping the last-known-good model live.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run <code>--mode incremental</code> and confirm run 2's
+attempt count. Then a design question: the strict gate aborts if <em>any</em> movie
+is unresolved — but what if a single permanently-broken ID (that you can't fix) means
+the batch can <em>never</em> succeed? How would you escape that trap without abandoning
+strictness? (Hint: it involves the <code>terminal-absent</code> state.) Bring me your
+answer before Lesson 8.
+</div>
+
+<hr>
+<p>
+Failures are now survivable and completeness is strict. But there's a subtler bug
+hiding in <em>resume</em> itself: if a crash strikes mid-merge, naively re-running a
+shard <strong>double-counts</strong> it — the over-counting twin of Phase 1's
+under-count. <strong>Lesson 8</strong> makes aggregation <strong>exactly-once</strong>
+with an atomic (model+ledger) snapshot.
+</p>
+
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><strong>Primary —</strong> <a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/">Marc Brooker, <em>Exponential Backoff And Jitter</em></a> (AWS Architecture Blog) — why backoff alone isn't enough and jitter prevents synchronized retry spikes.</li>
+<li><a href="../reference/adr/0002-strict-completeness-incremental-batch.md">ADR-0002</a> — incremental batch; strict-on-resolution completeness; transient vs terminal; bounded retries → loud abort.</li>
+<li><a href="https://docs.python.org/3/library/asyncio-sync.html#asyncio.Lock">asyncio.Lock</a> — serializing the rate limiter's wait so only one coroutine sleeps at a time.</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 4 · Lesson 7 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Lesson 8 — exactly-once resume &amp; the double-count bug ⚙</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

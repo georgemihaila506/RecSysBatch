@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 4 — The Recommender &amp; the Aggregation Race · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 2 · Lesson 4 · ⚙ processes + 🧵 the race</p>
+<h1>The Recommender &amp; the Aggregation Race</h1>
+<p class="subtitle">Build the dumb model, hit the memory wall a second time, then watch the GIL fail to protect a shared counter.</p>
+
+<p>
+Now we build the thing the whole pipeline feeds: the recommender. It's
+<em>deliberately</em> dumb — the point of this project is concurrency, not machine
+learning. But "dumb" doesn't mean "easy": this model walks straight into the
+memory wall again, and into the single most important concurrency bug in the
+course — a <strong>data race</strong>.
+</p>
+
+<h2>The model: item-item co-occurrence</h2>
+<p>
+For every pair of movies the <em>same user</em> rated, increment a counter:
+<em>"people who rated X also rated Y."</em> A user who rated {A, B, C} produces the
+pairs A–B, A–C, B–C. Count those over everyone, and the movies that most co-occur
+with X are your recommendations. That's the entire model.
+</p>
+<pre><code>from itertools import combinations
+for a, b in combinations(sorted(user_movies), 2):
+    cooccur[(a, b)] += 1            # the whole recommender, one line</code></pre>
+
+<h2>The wall returns: O(pairs), not O(ratings)</h2>
+<p>
+Here's the trap. Streaming bounded the <em>input</em> at flat memory — but the
+<em>output</em> of this step is pairs, and pairs grow <strong>quadratically</strong>.
+A user with <em>r</em> rated movies makes <code>C(r, 2) ≈ r²/2</code> pairs. A
+power-user with 5,000 ratings generates ~12.5&nbsp;<em>million</em> pairs alone. The
+full 87k×87k movie matrix is ~7.6&nbsp;<em>billion</em> cells. The bounded-memory
+mission is violated all over again — this time by what we <em>produce</em>, not what
+we read.<sup class="cite"><a href="#s1">1</a></sup>
+</p>
+<pre><code>python experiments\lesson04_race.py data\raw\ml-32m\ratings.csv --mode scale --rows 2000000</code></pre>
+
+<h2>The fix: a per-user pair cap</h2>
+<p>
+Bound the blow-up <em>at its source</em>: if a user rated more than <em>N</em>
+movies, sample <em>N</em> of them before forming pairs. That caps any single user's
+contribution at <code>C(N, 2)</code> — a constant — so no one power-user can
+detonate memory. Start at <strong>N ≈ 200</strong>; it's a tunable knob (ADR-0003).
+</p>
+<p class="note">
+<strong>Honest residual risk.</strong> The cap bounds the pairs <em>per user</em>,
+but not the total <em>distinct-pair set</em> across ~200k users — the merged matrix
+could still grow with the <em>diversity</em> of pairs. The standby mitigation
+(<strong>top-K neighbours per movie</strong> and/or a <strong>count threshold T</strong>)
+is deferred until measurement shows it's needed. Don't pre-optimize — but know the
+risk is there. (ADR-0003.)
+</p>
+
+<h2>Now aggregate across workers — and meet the race</h2>
+<p>
+Counting is CPU-bound, so we want multiple workers. The naive instinct: one shared
+<code>cooccur</code> dict, every worker increments it. Watch it break:
+</p>
+<pre><code>tmp = shared[k]      # READ
+shared[k] = tmp + 1  # MODIFY-WRITE   <-- not atomic: two steps, not one</code></pre>
+<p>
+That <code>+=</code> is <strong>read-modify-write</strong>: read the value, add
+one, store it back. If two threads read <code>shared[k]</code> as 41 before either
+writes, both store 42 — and one increment <strong>vanishes</strong>. Run it and
+count the lost updates:
+</p>
+<pre><code>python experiments\lesson04_race.py data\raw\ml-32m\ratings.csv --mode race</code></pre>
+
+<div class="key">
+<strong>The GIL does NOT save you.</strong> It's tempting to think "one lock on the
+interpreter means threads can't stomp each other." But the GIL serializes
+<em>bytecodes</em>, not your <em>logical</em> operation. <code>+=</code> compiles to
+several bytecodes, and the GIL can switch threads <em>between the read and the
+write</em>. The race lives in that gap. This is the dark side of the same GIL that
+<em>helped</em> you in Lesson 3.<sup class="cite"><a href="#s2">2</a></sup>
+</div>
+
+<h2>Two ways to kill it</h2>
+
+<h3>Fix 1 — a Lock (correct, but it serializes)</h3>
+<pre><code>with lock:
+    shared[k] += 1     # now the read-modify-write is atomic</code></pre>
+<p>
+This is correct. But every increment now waits for the lock, so the hot path runs
+one-at-a-time — you've added threads and then forbidden them from overlapping on the
+thing that matters. The race is gone; so is much of the parallelism. The
+<code>--mode race</code> timing shows the cost.
+</p>
+
+<h3>Fix 2 — partition → merge (correct <em>and</em> lock-free)</h3>
+<pre><code>local = Counter()                 # each worker owns a PRIVATE dict
+for ...: local[pair] += 1         # no sharing -> nothing to race
+total = sum(locals, Counter())    # merge = element-wise ADD</code></pre>
+<p>
+Each worker counts into its own dict; at the end we add the dicts together. This
+works because integer addition is <strong>associative and commutative</strong> — the
+merge is order-independent, so there's nothing to synchronize. No lock, no
+contention, and it's the better fit here. <em>Don't share, then add</em> beats
+<em>share, then guard</em>. (ADR-0003.)
+</p>
+
+<h2>Processes make the right choice mandatory ⚙</h2>
+<p>
+Co-occurrence counting is CPU-bound, so the real pipeline runs it in a
+<strong>process pool</strong> — separate interpreters that sidestep the GIL and
+actually use multiple cores. And here's the elegant part: processes
+<strong>share no memory</strong>. The shared-counter race is
+<em>impossible by construction</em>. Each worker returns a partial dict; you sum
+them. Partition→merge isn't a design choice with processes — it's the
+<em>only</em> option, which is exactly why it's the clean one.
+</p>
+<pre><code>from concurrent.futures import ProcessPoolExecutor
+with ProcessPoolExecutor() as ex:
+    partials = list(ex.map(count_shard, shard_paths))   # CPU work, real cores
+model = merge(partials)                                  # order-independent sum</code></pre>
+<pre><code>python experiments\lesson04_race.py data\raw\ml-32m\ratings.csv --mode processes --out data\shards</code></pre>
+<p>
+The script confirms the process-pool result is <em>identical</em> to the serial one
+(merge order doesn't matter) and reports the speedup — measured, per ADR-0003 and
+the read-side
+<a href="../reference/adr/0003-cooccurrence-bounding-partition-merge.md">decision record</a>.
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">Threads increment a shared counter and updates go missing. Why doesn't the GIL prevent this?</p>
+<button data-correct>The GIL serializes individual bytecodes, but <code>+=</code> is several bytecodes — the interpreter can switch threads between the read and the write, losing an update.</button>
+<button>The GIL only protects C extensions, not pure-Python integers, which are unlocked.</button>
+<button>The GIL was released because the counter operation is I/O-bound, not CPU-bound.</button>
+<p class="feedback" data-when-right>Exactly. Atomicity at the bytecode level is not atomicity of your logical read-modify-write. The switch can land in the gap between reading the value and storing the incremented one — and there goes an update.</p>
+<p class="feedback" data-when-wrong>It's not about C vs. Python or I/O. The GIL guarantees one <em>bytecode</em> at a time, but <code>+=</code> is multiple bytecodes; a thread switch between the read and the write is where the update is lost.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Why is partition→merge a better fix than a lock here — and why can't a process pool race at all?</p>
+<button data-correct>Each worker counts into a private dict and the dicts are summed (associative add), so there's no shared state to guard; processes share no memory, so that private-then-sum pattern is forced.</button>
+<button>Locks are buggy, while partition→merge is guaranteed correct only on a single core.</button>
+<button>A process pool uses a hidden global lock that serializes increments safely.</button>
+<p class="feedback" data-when-right>Right on both counts. Removing the sharing removes the race outright (no lock needed), and since processes have separate memory, "private then merge" is the only thing you <em>can</em> do — the clean design is forced on you.</p>
+<p class="feedback" data-when-wrong>Locks aren't buggy and there's no hidden global lock. The key idea: partition→merge eliminates shared state entirely, so nothing needs guarding — and separate processes have separate memory, which makes that the only option.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run <code>--mode race</code> a few times: does the LOST count change run to run? Why does that non-determinism make races so nasty to debug? Then run <code>--mode processes</code> on your shards and bring me the speedup and the distinct-pair count — and tell me whether that pair count worries you (recall the residual risk). Predict before you run.
+</div>
+
+<hr>
+<p>
+That's the recommender built and the race understood and killed twice over. Next is
+<strong>Checkpoint B</strong> — which interleaves this race fix against Phase 1's
+offset under-count (one over-counts under contention, the other under-counts from
+splitting) — then Phase 3 puts <em>asyncio</em> on real network work.
+</p>
+
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><a href="../reference/adr/0003-cooccurrence-bounding-partition-merge.md">ADR-0003</a> — per-user pair cap + partition→merge; the O(pairs) trap and the residual distinct-pair-set risk.</li>
+<li id="s2"><strong>Primary —</strong> <a href="https://www.dabeaz.com/python/UnderstandingGIL.pdf">David Beazley, <em>Understanding the Python GIL</em></a> (<a href="https://www.youtube.com/watch?v=Obt-vMVdM8s">video</a>) — what the GIL does and does <em>not</em> guarantee; why it can't prevent a read-modify-write race.</li>
+<li><a href="https://docs.python.org/3/library/itertools.html#itertools.combinations">itertools.combinations</a> — generating the unordered movie pairs per user.</li>
+<li><a href="https://docs.python.org/3/library/concurrent.futures.html#processpoolexecutor">concurrent.futures — ProcessPoolExecutor</a> — CPU-bound work across separate interpreters.</li>
+<li><a href="https://docs.python.org/3/library/collections.html#collections.Counter">collections.Counter</a> — partial counts whose <code>update()</code> adds (the merge).</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 2 · Lesson 4 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Checkpoint B → Phase 3 (the network stage) ⚡</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

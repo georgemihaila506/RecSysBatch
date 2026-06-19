@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkpoint A — Phase 1 Retrieval · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Checkpoint A · after Phase 1 · retrieval — no new material</p>
+<h1>Checkpoint A</h1>
+<p class="subtitle">Pull Phase 1 back out of memory cold. The effort of retrieving is the point — that's what makes it stick.</p>
+
+<p>
+No new ideas live here. These questions interleave the four things Phase 1 taught —
+the memory wall, streaming, the offset under-count, and the guard — and make you
+<em>retrieve</em> them rather than re-read them. Answer before you peek; a wrong
+guess you then correct beats a smooth re-read. Then come do the one
+<strong>say-it-out-loud</strong> task at the bottom.
+</p>
+
+<h2>Retrieve</h2>
+
+<div class="quiz" data-quiz>
+<p class="q">In Lesson 1 the naive load's peak memory rose ~31 bytes per row. What did that number turn out to <em>be</em>?</p>
+<button data-correct>The raw cost of the four typed columns — userId, movieId (int64), rating (float64), timestamp (int64) = 32 bytes/row. The measurement matched the theory.</button>
+<button>pandas' fixed per-DataFrame overhead, unrelated to the columns.</button>
+<button>Disk read-ahead buffering by the OS.</button>
+<p class="feedback" data-when-right>Yes — the marginal cost was the typed columns themselves, one row at a time. That's why peak scaled linearly with rows and would eventually cross your RAM.</p>
+<p class="feedback" data-when-wrong>Recall the arithmetic: four 8-byte columns = 32 bytes/row, almost exactly the 31 you measured. The slope <em>was</em> the column data — not fixed overhead or OS buffering.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Streaming a global mean needs no boundary handling, but streaming per-user work does. Why?</p>
+<button data-correct>A sum/count is associative — where you split the stream doesn't change it — but a user can straddle a chunk seam, so per-user grouping must reunite their rows (carry-over).</button>
+<button>Means use floats and grouping uses ints, which round differently across chunks.</button>
+<button>groupby can't run inside a chunked read at all.</button>
+<p class="feedback" data-when-right>Right. Associativity is the dividing line: folds don't care where you cut; entity-keyed work does, because the entity can land on both sides of the cut.</p>
+<p class="feedback" data-when-wrong>It's not dtypes, and groupby works fine per chunk. The real reason is associativity — a sum survives any split, but a user's rows can fall on both sides of a seam.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Offset-sharding (cut every M rows) and the resume bug you'll meet in Phase 4 are <em>both</em> correctness failures. Which direction does each go?</p>
+<button data-correct>Offset-sharding UNDER-counts (cross-shard pairs are never formed); the Phase-4 resume bug OVER-counts (already-merged shards get added again).</button>
+<button>Both under-count, for the same reason.</button>
+<button>Both over-count, for the same reason.</button>
+<p class="feedback" data-when-right>Exactly the contrast to hold onto. Lost pairs vs. double-added counts — opposite directions, different mechanisms. Phase 4 will make the over-count concrete.</p>
+<p class="feedback" data-when-wrong>They go opposite ways. Splitting a user <em>loses</em> pairs (under-count); re-merging a shard on resume <em>adds</em> counts twice (over-count). Different bugs, different signs.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">A user with n distinct movies is split across two shards as n₁ | n₂. How many pairs does offset-sharding lose?</p>
+<button data-correct>n₁ × n₂ — every pair that bridges the two parts, since neither shard sees both halves.</button>
+<button>C(n₁, 2) + C(n₂, 2) — the pairs kept inside each shard.</button>
+<button>Zero — the merge step re-creates them.</button>
+<p class="feedback" data-when-right>Correct. You keep the within-shard pairs and lose exactly the cross product n₁·n₂. The merge only sums what each shard produced — it can't invent pairs nobody formed.</p>
+<p class="feedback" data-when-wrong>n₁·n₂ is the loss — the cross-shard pairs. C(n₁,2)+C(n₂,2) is what survives, and the merge can't recover the missing ones because no shard ever generated them.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Why is the monotonicity guard worth a hard crash instead of a warning-and-continue?</p>
+<button data-correct>A violation means users are scattered and the model is silently under-counting — continuing ships a quietly wrong result; crashing makes the failure visible and fixable.</button>
+<button>Warnings are slower to print than raising an exception.</button>
+<button>The guard is only cosmetic; continuing would be equally correct.</button>
+<p class="feedback" data-when-right>Yes. The guard exists precisely to refuse silent-wrongness. A warning you can scroll past defeats the purpose; the loud abort is the feature.</p>
+<p class="feedback" data-when-wrong>It's not about print speed, and it's far from cosmetic. If userId isn't sorted, the output is silently wrong — so the guard turns that into a crash you can't ignore.</p>
+</div>
+
+<h2>Connect the four</h2>
+<p>
+One thread runs through all of Phase 1: <strong>bound the memory, then keep the
+answer correct as you do.</strong> Streaming bounded the memory; carry-over and
+range-sharding kept per-user aggregation correct across two kinds of boundary
+(chunk and shard); the guard refuses to proceed when the assumption that makes it
+all work is violated. Threads then sped up the read — measured, not assumed.
+</p>
+
+<div class="ask">
+<strong>Say it out loud (the real checkpoint).</strong> Without looking, explain to me
+in three sentences: (1) what made peak memory grow in Lesson 1, (2) the two
+different boundaries Phase 1 had to handle and the fix for each, and (3) which way
+offset-sharding gets the answer wrong and what catches it. If any sentence is
+shaky, that's exactly the one to re-read before Phase 2.
+</div>
+
+<hr>
+<div class="lesson-nav">
+<span>Checkpoint A · between Phase 1 and Phase 2</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Phase 2 — the recommender &amp; the aggregation race ⚙🧵</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

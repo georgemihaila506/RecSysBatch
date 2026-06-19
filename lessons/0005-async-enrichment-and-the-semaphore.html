@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 5 — Async Enrichment &amp; the Semaphore · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 3 · Lesson 5 · ⚡ asyncio — real network I/O</p>
+<h1>Async Enrichment &amp; the Semaphore</h1>
+<p class="subtitle">The model you wanted to use honestly, finally on the work it was built for.</p>
+
+<p>
+Here's the awkward truth this project had to face: in a pure local-disk batch,
+<strong>asyncio has no job</strong>. Reads are disk I/O (threads), counting is
+CPU-bound (processes), merging is arithmetic. There's nothing to <code>await</code>.
+Forcing asyncio in would be theatre. So instead of faking work, we added
+<em>real</em> work: <strong>enrich each unique movie</strong> (~87k in MovieLens
+32M) with metadata from a public API. That's a network-bound stage — and network
+I/O is asyncio's textbook win.<sup class="cite"><a href="#s1">1</a></sup>
+</p>
+
+<h2>Why network, not disk</h2>
+<p>
+You already know I/O-bound from CPU-bound. The new nuance is a split <em>within</em>
+I/O: <strong>disk I/O ≠ network I/O</strong>. Local-disk reads have no true async in
+the stdlib (libraries fake it with threads), which is why Lesson 3 read shards with
+a <em>thread</em> pool. Network waits are different — they're long, numerous, and
+genuinely awaitable. Thousands of movies, each a slow round-trip, is precisely the
+shape asyncio was designed for.
+</p>
+
+<h2>The cost of doing it the obvious way</h2>
+<p>
+Fetch one movie, wait for the reply, fetch the next: serial. At ~300&nbsp;ms per
+request, 87,000 movies is <strong>over 7 hours</strong> of mostly <em>waiting</em> —
+the CPU idle the entire time, blocked on the network. Measure the collapse:
+</p>
+<pre><code>python experiments\lesson05_async.py --mode serial-vs-async --count 200</code></pre>
+<pre><code>serial (await 1) : 28.20 s
+concurrent       :  1.88 s   speedup: 15.0x
+all 87k SERIAL          : ~6.8 hours
+all 87k CONCURRENT      : ~27 minutes        # same one thread</code></pre>
+
+<div class="key">
+<strong>The win is overlapping waits, not adding cores.</strong> This is one thread,
+one event loop. When a coroutine hits <code>await</code> on a network read, it
+<em>yields</em> the loop, which immediately runs another coroutine. While request A
+waits for its reply, requests B…Z are already in flight. No threads, no processes,
+no GIL contention — just a single thread that never sits idle during a wait. That's
+why asyncio beats threads <em>here</em>: thousands of cheap coroutines vs. thousands
+of expensive OS threads.
+</div>
+
+<h2>The mechanism</h2>
+<pre><code>async def one(movie_id):
+    async with sem:                      # bounded concurrency (below)
+        return await fetch(movie_id)     # yields the loop during the wait
+
+tasks = [asyncio.create_task(one(m)) for m in movie_ids]
+results = await asyncio.gather(*tasks)   # all in flight; collect as they finish</code></pre>
+<p>
+<code>create_task</code> schedules every fetch onto the loop;
+<code>gather</code> waits for them collectively. Between them, the loop juggles
+hundreds of half-finished requests, advancing whichever one's network reply just
+arrived.<sup class="cite"><a href="#s2">2</a></sup>
+</p>
+
+<h2>The load-bearing primitive: the Semaphore</h2>
+<p>
+Notice the <code>async with sem</code>. <strong>You must not fire all 87k requests
+at once.</strong> Do that and you open tens of thousands of simultaneous sockets —
+your OS runs out of file descriptors, and the API answers with <code>429 Too Many
+Requests</code> or bans your key outright. <em>Uncapped concurrency is a bug.</em>
+</p>
+<p>
+An <code>asyncio.Semaphore(N)</code> caps the <strong>in-flight</strong> count: only
+<em>N</em> coroutines hold it at once; the rest block at <code>async with sem</code>
+until a slot frees. Sweep the cap and watch the trade-off:
+</p>
+<pre><code>python experiments\lesson05_async.py --mode semaphore --count 500</code></pre>
+<p class="note">
+<strong>The Semaphore is a limit, not a throttle to maximize.</strong> Raising it
+speeds things up — until you saturate, after which more concurrency just buys
+diminishing returns and rising risk (sockets, 429s, memory). The right value is
+"fast enough while staying a polite, in-bounds client," not "as high as possible."
+This is the <em>bounded concurrency</em> skill from the mission, made concrete.
+</p>
+
+<h2>Real network I/O (no key needed)</h2>
+<p>
+The mock above uses <code>asyncio.sleep</code> to teach the mechanics. To prove the
+concurrency is real, <code>--mode real</code> uses <strong>aiohttp</strong> — the
+async HTTP client — against httpbin's delay endpoint, which sleeps server-side:
+</p>
+<pre><code>pip install aiohttp
+python experiments\lesson05_async.py --mode real --count 50 --concurrency 20</code></pre>
+<p>
+<code>aiohttp</code> is the project's one deliberate non-stdlib dependency,
+scoped to exactly this stage (ADR-0001) — the stdlib has no async HTTP client. In
+the real pipeline this hits TMDB or OMDb (which need a free API key); the mechanics
+you just measured are identical.
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">Why does asyncio beat a thread pool for enriching 87k movies, when threads were the right tool for reading shards?</p>
+<button data-correct>Both are I/O waits, but network waits are awaitable, so one event loop overlaps thousands of cheap coroutines — far lighter than thousands of OS threads, and disk reads aren't truly awaitable in the stdlib.</button>
+<button>asyncio uses multiple CPU cores while threads are stuck on one because of the GIL.</button>
+<button>Threads can't do network I/O at all, only disk I/O.</button>
+<p class="feedback" data-when-right>Right. It's not about cores — asyncio is single-threaded. It wins because network waits yield the loop, so one thread juggles thousands of in-flight requests cheaply, whereas the same scale in OS threads is expensive. Disk reads lack true stdlib async, so those stayed on threads.</p>
+<p class="feedback" data-when-wrong>asyncio doesn't use more cores — it's one thread. And threads can do network I/O. The real reason: network waits are awaitable, so a single event loop overlaps thousands of lightweight coroutines, far cheaper than thousands of OS threads.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">What does the <code>asyncio.Semaphore</code> actually protect against?</p>
+<button data-correct>Too many simultaneous in-flight requests — which exhausts sockets/file descriptors and triggers API rate-limits (429) or bans.</button>
+<button>Two coroutines corrupting a shared variable, the way a threading lock prevents a race.</button>
+<button>The event loop running out of CPU time on a single core.</button>
+<p class="feedback" data-when-right>Exactly. It caps the in-flight count so you stay a well-behaved client. It's a concurrency <em>limit</em>, not mutual exclusion — coroutines on one thread don't have the read-modify-write race threads do.</p>
+<p class="feedback" data-when-wrong>That's a threading lock's job (mutual exclusion). Single-threaded coroutines don't race on shared variables the same way. The Semaphore bounds how many requests are in flight at once — protecting sockets and your API quota.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run the <code>--mode semaphore</code> sweep and bring me the wall times at 1, 5, 20, 100, 500. Where does it stop getting faster, and why? Then a thought experiment: if the real API allows 40 requests/second, how would you pick the Semaphore size — and is the Semaphore alone enough to guarantee that rate? (It isn't quite — tell me what's missing.) Predict before Lesson 6.
+</div>
+
+<hr>
+<p>
+asyncio now does honest network work, bounded by a Semaphore. But enrichment is the
+<em>slow</em> stage, and the reader is fast — left alone, the reader would race ahead
+and pile up unbounded work in memory. <strong>Lesson 6</strong> makes asyncio the
+<em>conductor</em>: a bounded queue between stages so the slow enricher pushes back
+on the fast reader — <strong>backpressure</strong>.
+</p>
+
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><a href="../reference/adr/0001-asyncio-role-network-enrichment.md">ADR-0001</a> — asyncio earns its place via a real network-enrichment stage; the disk-vs-network decomposition.</li>
+<li id="s2"><strong>Primary —</strong> <a href="https://docs.python.org/3/library/asyncio-task.html">asyncio — Coroutines and Tasks</a> (<code>create_task</code>, <code>gather</code>) and <a href="https://docs.python.org/3/library/asyncio-sync.html#asyncio.Semaphore">asyncio — Semaphore</a>.</li>
+<li><a href="https://docs.aiohttp.org/en/stable/client_quickstart.html">aiohttp — Client Quickstart</a> — the async HTTP client (<code>ClientSession</code>), the one scoped non-stdlib dep.</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 3 · Lesson 5 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Lesson 6 — the conductor &amp; backpressure ⚡</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

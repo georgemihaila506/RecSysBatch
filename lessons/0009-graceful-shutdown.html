@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 9 — Graceful Shutdown: the Asymmetric Drain · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 5 · Lesson 9 · 🧵⚡⚙ graceful shutdown</p>
+<h1>Graceful Shutdown — the Asymmetric Drain</h1>
+<p class="subtitle">Ctrl-C is the one crash you can actually prepare for. The trick is stopping each stage the way its economics demand.</p>
+
+<p>
+Phase 4 simulated crashes with exceptions. Now the real one: an operator hits
+<strong>Ctrl-C</strong> at 2&nbsp;a.m. At that instant, three things are live — the
+asyncio conductor (enrichment coroutines), the process pool (workers mid-pair-count),
+and the checkpoint — and they must stop <em>in the right order</em>, or you corrupt a
+partial write or throw away a snapshot and make resume re-do hours of work.
+</p>
+
+<h2>What the default Ctrl-C does (the bug)</h2>
+<p>
+By default, Ctrl-C raises <code>KeyboardInterrupt</code> in <em>every</em> process,
+including the pool workers. A worker killed mid-write leaves a corrupt partial; the
+parent dies without a final snapshot, so resume restarts from the last checkpoint
+instead of from <em>now</em>. Both are avoidable — but only if you take control of the
+signal.
+</p>
+
+<h2>Mandatory mechanic 1 — workers ignore SIGINT</h2>
+<p>
+Ctrl-C should hit <strong>only the parent</strong>, which then orchestrates an orderly
+stop. So the process-pool initializer makes every worker ignore the signal:
+</p>
+<pre><code>def worker_ignores_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+ProcessPoolExecutor(initializer=worker_ignores_sigint)   # workers never die mid-write</code></pre>
+
+<h2>Mandatory mechanic 2 — the Windows signal gotcha</h2>
+<p>
+The clean asyncio way to catch a signal is <code>loop.add_signal_handler</code>. On
+Windows it <strong>raises <code>NotImplementedError</code></strong> — verified on this
+machine. You met the Proactor's quirks back in Lesson 6; this is another. The
+portable fix: try the asyncio way, fall back to a C-level
+<code>signal.signal</code> handler that hops onto the loop thread-safely to set an
+<code>asyncio.Event</code>:
+</p>
+<pre><code>try:
+    loop.add_signal_handler(signal.SIGINT, on_signal)        # POSIX
+except NotImplementedError:                                  # Windows
+    signal.signal(signal.SIGINT,
+                  lambda *_: loop.call_soon_threadsafe(on_signal))</code></pre>
+<p>
+<code>call_soon_threadsafe</code> matters: a C signal handler runs between bytecodes,
+not inside the loop, so it can't touch loop state directly — it schedules the real
+work onto the loop instead.<sup class="cite"><a href="#s1">1</a></sup>
+</p>
+
+<h2>First Ctrl-C — the asymmetric drain</h2>
+<p>
+Now the heart of it. The two live stages have <strong>opposite drain economics</strong>,
+so you do <em>not</em> just "cancel everything":
+</p>
+<table>
+<tr><th>Stage</th><th>Character</th><th>On Ctrl-C</th><th>Why</th></tr>
+<tr><td>Enrichment (asyncio)</td><td>long, but cheap to abandon</td><td><strong>cancel now</strong></td><td>keyed store → resume just refetches</td></tr>
+<tr><td>Count shards (process pool)</td><td>short, but un-cancellable</td><td><strong>let finish</strong></td><td><code>run_in_executor</code> can't be cancelled; killing risks a corrupt partial</td></tr>
+</table>
+<pre><code>python experiments\lesson09_shutdown.py --mode auto</code></pre>
+<pre><code>signal install   : signal.signal (Windows fallback)
+&gt;&gt;&gt; Ctrl-C: starting asymmetric drain
+    1) stop scheduling new work
+    2) CANCEL in-flight enrichment (cheap; resume refetches)
+    3) LET count shards finish (short; un-cancellable; clean partial writes)
+    4) write FINAL atomic snapshot (model + ledger)   [ADR-0005]
+    5) pool.shutdown(wait=True)
+enrichment       : 200 cancelled, 0 done
+count shards     : 4/4 finished cleanly
+exit code        : 130  (interrupted-but-resumable)</code></pre>
+
+<div class="key">
+<strong>Watch the asymmetry in the timing.</strong> The 200 enrichment coroutines were
+cancelled <em>instantly</em>; the drain then <em>waited ~1 second</em> for the 4
+in-flight count shards to finish. That's the whole idea: abandon the work that's cheap
+to redo, protect the work that would corrupt if killed — and force a
+<strong>final atomic snapshot</strong> (ADR-0005) so resume re-does almost nothing.
+Draining enrichment instead would mean waiting <em>hours</em>; killing the counters
+would mean corruption. Asymmetric is correct.
+</div>
+
+<h2>Second Ctrl-C — hard abort</h2>
+<p>
+An operator who can't wait for the drain presses Ctrl-C <em>again</em>. The second
+press escalates: stop the drain, terminate the pool
+(<code>cancel_futures=True</code>), snapshot only already-<em>committed</em> work, and
+exit non-zero. It's safe precisely because resume is cheap (ADR-0005) — you lose at
+most the last K shards.
+</p>
+
+<h2>Exit codes are an API</h2>
+<p>
+A nightly cron needs to know <em>which</em> kind of stop happened. Three codes, three
+meanings:
+</p>
+<table>
+<tr><th>Code</th><th>Meaning</th><th>Operator action</th></tr>
+<tr><td><code>0</code></td><td>finished, complete</td><td>nothing — model is fresh</td></tr>
+<tr><td><code>130</code></td><td>interrupted, drained, resumable</td><td>re-run; resume finishes the rest</td></tr>
+<tr><td>non-zero</td><td>strict-abort (ADR-0002) or hard-abort</td><td>investigate; last-known-good still serves</td></tr>
+</table>
+
+<div class="quiz" data-quiz>
+<p class="q">Why cancel enrichment immediately but let the count shards finish, rather than cancelling both?</p>
+<button data-correct>Enrichment is long but cheap to abandon (resume refetches), while count shards are short, can't be cooperatively cancelled, and killing one risks a corrupt partial write.</button>
+<button>Enrichment is more important than counting, so it's protected first.</button>
+<button>Counting can be cancelled safely, but enrichment cannot, so enrichment must finish.</button>
+<button>Both should be cancelled; letting counting finish is a mistake.</button>
+<p class="feedback" data-when-right>Right. The asymmetry comes from drain economics, not importance: abandon what's cheap to redo, protect what would corrupt if killed. Draining enrichment could take hours; the counters are seconds from done.</p>
+<p class="feedback" data-when-wrong>It's not about which stage matters more, and it's the opposite of "counting is cancellable." Enrichment cancels cheaply (resume refetches); the un-cancellable counters must finish to avoid a corrupt partial.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">On Windows, <code>loop.add_signal_handler(SIGINT, …)</code> raises <code>NotImplementedError</code>. What's the correct fallback?</p>
+<button data-correct>Install a C-level <code>signal.signal</code> handler that calls <code>loop.call_soon_threadsafe</code> to set an asyncio.Event the conductor awaits.</button>
+<button>Catch the NotImplementedError and poll a flag in a busy loop instead.</button>
+<button>Run the event loop in a worker process where add_signal_handler works.</button>
+<button>Ignore SIGINT entirely on Windows, since it can't be handled there.</button>
+<p class="feedback" data-when-right>Exactly. The C handler runs between bytecodes and can't touch loop state directly, so it hops onto the loop via call_soon_threadsafe and sets the shutdown Event. Clean, no polling.</p>
+<p class="feedback" data-when-wrong>No busy-poll, no separate process, and you definitely don't ignore it in the parent. Use signal.signal and bridge to the loop with call_soon_threadsafe to set the Event the conductor is waiting on.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run <code>--mode interactive</code> and press Ctrl-C
+once — watch the drain. Then run it again and press Ctrl-C <em>twice</em> quickly to
+trigger the hard-abort path. Question: the workers ignore SIGINT, so how does the
+<em>parent</em> actually make a ProcessPool worker stop on the second Ctrl-C, given
+its future can't be cancelled? (Hint: it's a blunter instrument than cancellation.)
+Bring me your answer before Phase 6.
+</div>
+
+<hr>
+<p>
+The pipeline now stops as carefully as it runs: Ctrl-C drains asymmetrically,
+snapshots, and exits with a code that means something; a second Ctrl-C escalates.
+Only one phase remains — <strong>Phase 6</strong> assembles all three models into one
+end-to-end batch, <em>measures</em> the flat-memory and timing claims you've been
+making, and ships it.
+</p>
+
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><strong>Primary —</strong> <a href="https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.loop.add_signal_handler">asyncio — loop.add_signal_handler</a> (Unix-only) and <a href="https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.loop.call_soon_threadsafe">call_soon_threadsafe</a> — the loop-thread bridge for the Windows fallback.</li>
+<li><a href="../reference/adr/0006-graceful-shutdown-asymmetric-drain.md">ADR-0006</a> — asymmetric drain, two-stage Ctrl-C, workers ignore SIGINT, the Windows fallback, and the three exit codes.</li>
+<li><a href="https://docs.python.org/3/library/signal.html#signal.signal">signal — signal.signal / SIG_IGN</a> — making workers ignore SIGINT; handlers run in the main thread between bytecodes.</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 5 · Lesson 9 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Phase 6 — assemble, measure &amp; ship 🧵⚡⚙</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 10 — Assemble, Measure &amp; Ship · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 6 · Lesson 10 · 🧵⚡⚙ the finale</p>
+<h1>Assemble, Measure &amp; Ship</h1>
+<p class="subtitle">Nine lessons of pieces. Now wire them into one batch, prove the claims you've been making, and ship it.</p>
+
+<p>
+Every stage exists. This lesson does three things: <strong>assemble</strong> them into
+one run-to-completion batch, <strong>measure</strong> the flat-memory and timing claims
+(no assuming — you know the rule), and <strong>ship</strong> the project with a README
+that explains the design.
+</p>
+
+<h2>Assemble — one conductor, three models</h2>
+<p>
+<a href="../pipeline.py" >pipeline.py</a> wires it together. Enrichment
+(network-bound, asyncio) and counting (CPU-bound, process pool) run
+<strong>concurrently</strong> under one event loop — counting runs via
+<code>run_in_executor</code> so the loop stays responsive while processes chew on
+pairs:
+</p>
+<pre><code>enrich_task  = asyncio.create_task(enrich_stage(...))          # ⚡ asyncio + retries
+count_future = loop.run_in_executor(None, count_stage, ...)    # ⚙ process pool
+model = await count_future
+await enrich_task
+resolution_gate(movie_ids, store)        # strict: build only if all RESOLVED</code></pre>
+<p>
+Reads use a thread pool (Lesson 3); counting caps pairs and partition→merges
+(Lessons 3–4); enrichment is Semaphore-bounded with retries and a strict store
+(Lessons 5–7); the merge is exactly-once with an atomic snapshot (Lesson 8); Ctrl-C
+drains asymmetrically (Lesson 9). All three models, each on the work it's best at.
+</p>
+
+<h2>The residual risk, finally paid down</h2>
+<p>
+Remember the ADR-0003 warning you <em>measured</em> in Lesson 4 — one shard alone
+produced ~9.7M distinct pairs, and the union across all shards threatened tens of GB?
+The pipeline finally applies the deferred mitigation: a <strong>count threshold T</strong>
+— ship only pairs seen ≥ T times, dropping the long tail of one-off co-occurrences
+that carry no signal. The model that ships is bounded by design, not by luck.
+</p>
+<pre><code>model = {pair: c for pair, c in model.items() if c &gt;= threshold}   # T from --threshold</code></pre>
+
+<h2>Measure — prove the flat-memory claim</h2>
+<p>
+Since Lesson 1 the whole thesis has been: <strong>peak memory stays flat as input
+grows.</strong> Lesson 1's naive load rose ~31 bytes/row into a wall. Now run the
+assembled batch at increasing shard counts and watch peak memory <em>not</em> move:
+</p>
+<pre><code>python pipeline.py --shards data\shards --max-shards 2  --threshold 2
+python pipeline.py --shards data\shards --max-shards 4  --threshold 2
+python pipeline.py --shards data\shards --max-shards 8  --threshold 2
+# PEAK MEMORY stays in the same band — flat, bounded, independent of input size</code></pre>
+<p class="note">
+<strong>This is the measurement that closes the loop.</strong> Lesson 1 gave you a
+rising line you could extrapolate into your RAM. The same axis now gives a flat line.
+That difference — streaming reads, capped pairs, a thresholded sparse model, bounded
+queues, checkpointed merges — <em>is</em> the entire project. Bring the two plots
+together and you can see the wall you defeated.
+</p>
+
+<h2>Ship — the README &amp; GitHub</h2>
+<p>
+A project isn't done until someone else can understand it. The
+<a href="../README.md">README</a> carries the pipeline diagram, the why-each-model
+table, the run commands, and links to all six ADRs — the design, communicable in one
+page. Then ship to a fresh repo, <strong>outside OneDrive</strong> (a syncing folder
+and a <code>.git</code> directory fight each other):
+</p>
+<pre><code>cd C:\Users\you\code        # NOT inside OneDrive
+git init RecSysBatch        # (copy the project here first)
+# add a .gitignore for data/, *.json snapshots, __pycache__/
+git add . &amp;&amp; git commit -m "RecSysBatch: overnight concurrency batch recommender"
+gh repo create RecSysBatch --public --source=. --push</code></pre>
+
+<h2>What you built</h2>
+<table>
+<tr><th>Model</th><th>Stage</th><th>Lesson(s)</th></tr>
+<tr><td>🧵 threads</td><td>parallel shard reads</td><td>3</td></tr>
+<tr><td>⚙ processes</td><td>co-occurrence counting</td><td>4</td></tr>
+<tr><td>⚡ asyncio</td><td>network enrichment + the conductor</td><td>5–6</td></tr>
+<tr><td>all three</td><td>resilience, exactly-once, graceful shutdown</td><td>7–9</td></tr>
+</table>
+<p>
+And the through-line that mattered more than any single primitive: <strong>partition
+by the key you aggregate over, then merge by addition</strong> — and turn every
+silent correctness risk into a loud failure.
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">In the assembled pipeline, why can enrichment and counting run concurrently under one event loop without fighting for the CPU?</p>
+<button data-correct>Enrichment is I/O-bound (mostly awaiting the network, yielding the loop), while counting runs in a separate process pool via run_in_executor, so it uses other cores without blocking the loop.</button>
+<button>Because the GIL lets asyncio and the process pool share a core by time-slicing bytecodes evenly.</button>
+<button>Because counting is also async, so both stages await on the same loop.</button>
+<button>They don't run concurrently; the pipeline runs them strictly one after the other.</button>
+<p class="feedback" data-when-right>Right. The loop spends enrichment's time waiting on I/O, and the CPU-heavy counting is offloaded to separate processes (real cores) through run_in_executor — so neither starves the other.</p>
+<p class="feedback" data-when-wrong>Counting isn't async, and it isn't serial here. The split works because enrichment yields the loop on I/O while the process pool does CPU work on other cores — the GIL isn't time-slicing them onto one core.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">You run the batch at 2, 4, then 8 shards and peak memory barely moves. What does that flat line confirm?</p>
+<button data-correct>Peak memory is bounded and independent of input size — streaming reads, the pair cap, the threshold, and bounded queues broke the link between input and memory that Lesson 1 measured.</button>
+<button>The dataset is too small to stress memory; a real run would grow linearly.</button>
+<button>The process pool is caching results, so repeated runs reuse memory.</button>
+<button>Memory is flat only because the threshold deletes the entire model.</button>
+<p class="feedback" data-when-right>Exactly. The flat line is the thesis proven: input grew, peak didn't. Every bounding decision across the course converges on this one measurable property.</p>
+<p class="feedback" data-when-wrong>It's not a small-data artifact, a cache, or an empty model. The flat line shows what the whole project engineered: peak memory decoupled from input size — the opposite of Lesson 1's rising wall.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run the <code>--max-shards</code> sweep and bring me your
+peak-memory numbers next to Lesson 1's. Is the line flat? Then ship it — and when the
+README is live, tell me, because the last skill of any engineer is communicating the
+design. If you want a stretch, ADR-0003's other mitigation (top-K neighbours per movie)
+and matrix factorization are Phase 7. Otherwise: you're done. Well done.
+</div>
+
+<hr>
+<p>
+That's all ten lessons. You built an overnight recommender batch that streams data
+larger than RAM at flat memory, exercises threads, processes, and asyncio each on
+honest work, survives flaky networks and crashes with exactly-once correctness, and
+shuts down gracefully on Windows — and you <em>measured</em> every claim along the way.
+</p>
+
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li><a href="../README.md">README.md</a> — the shipped design overview (pipeline, model rationale, ADR index, run commands).</li>
+<li><a href="../reference/architecture.md">architecture.md</a> · <a href="../reference/adr/">ADRs</a> · <a href="../reference/glossary.md">glossary</a> — the full design record.</li>
+<li><a href="https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.loop.run_in_executor">asyncio — run_in_executor</a> — bridging the process pool into the event loop.</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 6 · Lesson 10 of 10 · course complete 🎓</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · stretch: Phase 7 (matrix factorization · shared_memory)</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

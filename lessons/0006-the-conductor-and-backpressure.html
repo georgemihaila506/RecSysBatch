@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 6 — The Conductor &amp; Backpressure · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Phase 3 · Lesson 6 · ⚡ asyncio — the conductor</p>
+<h1>The Conductor &amp; Backpressure</h1>
+<p class="subtitle">A fast stage feeding a slow one is the memory wall waiting to happen. A bounded queue is the fix.</p>
+
+<p>
+Lesson 5 made enrichment fast, but it's still the <strong>slow</strong> stage —
+network round-trips, even concurrent ones, are slower than reading rows off disk.
+So the pipeline has a fast producer (the reader) feeding a slow consumer (the
+enricher). Left alone, that mismatch is a trap you've already met under a different
+name.
+</p>
+
+<h2>asyncio as the conductor</h2>
+<p>
+One event loop owns the whole pipeline and wires the stages together with an
+<code>asyncio.Queue</code>: the reader <code>put()</code>s work in, the enricher
+<code>get()</code>s it out. asyncio isn't just doing the network stage now — it's
+the <strong>conductor</strong> coordinating the flow between stages (ADR-0001).
+</p>
+<pre><code>q = asyncio.Queue(maxsize=K)
+async def reader():   #   fast
+    for item in source: await q.put(item)
+async def enricher(): #   slow
+    while True:
+        item = await q.get()
+        await fetch(item)          # the slow round-trip</code></pre>
+
+<h2>The unbounded queue IS the memory wall</h2>
+<p>
+Make that queue <em>unbounded</em> and the fast reader races ahead, dumping the
+entire input into the queue faster than the enricher drains it. The queue swells to
+hold <strong>everything</strong> — in memory. You bounded the file reads back in
+Phase 1; an unbounded queue quietly un-bounds them again, just relocated into a
+buffer. Measure it:
+</p>
+<pre><code>python experiments\lesson06_backpressure.py --mode unbounded --items 2000</code></pre>
+<pre><code>max queue depth  : 2,000   &lt;-- the ENTIRE input, buffered in RAM
+producer blocked : 0.00 s   &lt;-- reader never waited; it just hoarded memory
+wall time        : 4.02 s</code></pre>
+
+<h2>A bounded queue is backpressure</h2>
+<p>
+Give the queue a <strong>maxsize K</strong>. Now when it's full,
+<code>await q.put()</code> <em>suspends the reader</em> until the enricher frees a
+slot. The reader physically cannot get more than K items ahead. Its excess speed
+has nowhere to go, so it <strong>waits</strong> — and that waiting is
+<strong>backpressure</strong>: the slow stage reaching upstream and throttling the
+fast one.
+</p>
+<pre><code>python experiments\lesson06_backpressure.py --mode bounded --items 2000 --maxsize 50</code></pre>
+<pre><code>max queue depth  : 50      &lt;-- never more than K items in memory; FLAT
+producer blocked : 3.92 s   &lt;-- the reader spent the run pushed back
+wall time        : 4.02 s   &lt;-- SAME as unbounded</code></pre>
+
+<div class="key">
+<strong>Read those three lines together.</strong> Same wall time (4.02s) either way —
+the slow stage sets the tempo no matter what, so the reader's extra speed was never
+buying you anything. The only thing the unbounded queue "won" was a 2,000-item
+memory balloon. The bounded queue spends the reader's idle time <em>waiting</em>
+(3.92s blocked) instead of <em>hoarding</em> — and keeps memory flat at K. You trade
+nothing real for bounded memory. That's why backpressure is close to free.
+</div>
+
+<h2>The mechanism, both directions</h2>
+<p>
+An <code>asyncio.Queue(maxsize=K)</code> blocks in <em>both</em> directions, and
+that's the whole elegance:
+</p>
+<table>
+<tr><th>Call</th><th>Blocks when</th><th>Signal it sends</th></tr>
+<tr><td><code>await q.put(x)</code></td><td>queue is <strong>full</strong></td><td>"slow down" → upstream backpressure</td></tr>
+<tr><td><code>await q.get()</code></td><td>queue is <strong>empty</strong></td><td>"nothing to do" → consumer idles, no spin</td></tr>
+</table>
+<p>
+No manual signaling, no polling, no sleeps. The queue's fullness <em>is</em> the
+flow-control signal. A full queue means "the consumer is the bottleneck, stop
+producing"; an empty one means "the producer is behind, wait quietly."<sup class="cite"><a href="#s1">1</a></sup>
+</p>
+
+<h2>Semaphore vs. queue — two different bounds</h2>
+<p>
+You now have two bounding primitives, and it's worth not confusing them (recall the
+question at the end of Lesson 5):
+</p>
+<ul>
+<li><strong>Semaphore</strong> bounds <em>in-flight concurrency</em> — how many
+network requests are happening <em>at once</em> (protects sockets and your API quota).</li>
+<li><strong>Bounded queue</strong> bounds <em>buffered work</em> — how many items
+sit <em>waiting</em> between stages (protects memory, and applies backpressure).</li>
+</ul>
+<p class="note">
+<strong>And neither one bounds the <em>rate</em>.</strong> That was the trap in the
+Lesson 5 question: a Semaphore of 40 caps concurrency at 40, but if each request
+takes 10&nbsp;ms you'd still fire ~4,000/second — far over a 40/second limit. Rate
+limiting is a <em>third</em>, separate control (a token bucket / minimum spacing),
+which lands in Phase 4 alongside retries. Concurrency, buffering, and rate are three
+different knobs.
+</p>
+
+<div class="quiz" data-quiz>
+<p class="q">In the bounded run, wall time matched the unbounded run but the reader was "blocked" for 3.92s. What does that tell you?</p>
+<button data-correct>The slow stage sets the total time either way, so the reader's extra speed was useless — the bounded queue just spends it waiting instead of buffering, keeping memory flat for free.</button>
+<button>The bounded queue made the pipeline slower, which is the cost of saving memory.</button>
+<button>The reader was broken — being blocked means work was lost.</button>
+<p class="feedback" data-when-right>Exactly. Same throughput, bounded by the enricher. Backpressure didn't slow anything down; it converted wasted speed (and a memory balloon) into harmless waiting. Bounded memory at no real throughput cost.</p>
+<p class="feedback" data-when-wrong>Look at the wall times: 4.02s both ways — the bounded queue was <em>not</em> slower, and no work was lost (2,000 consumed). The blocking just replaced memory hoarding with waiting. The slow stage was always the bottleneck.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Why is an <em>unbounded</em> queue between a fast and a slow stage a memory bug?</p>
+<button data-correct>The fast stage outruns the slow one and the queue grows to hold the entire backlog in RAM — re-creating the memory wall the streaming reader was built to avoid.</button>
+<button>Unbounded queues are slower because they have to resize their internal array.</button>
+<button>It isn't a bug; an unbounded queue is the safe default for pipelines.</button>
+<p class="feedback" data-when-right>Right. Producer speed minus consumer speed accumulates in the buffer, without limit. You measured it: 2,000 items — the whole input — sitting in memory. Bounded memory means bounding every buffer, not just the file reads.</p>
+<p class="feedback" data-when-wrong>It's not about resize cost, and it's definitely not safe. A fast producer feeding a slow consumer through an unbounded queue piles the entire backlog into RAM — exactly the memory wall, relocated into a buffer.</p>
+</div>
+
+<div class="ask">
+<strong>Ask your teacher.</strong> Run the bounded mode at <code>--maxsize</code> 10, 50, 500 and watch max queue depth track K while wall time holds steady. Then the design question: what's the <em>downside</em> of a tiny K (say 1), and of a huge K (say 100,000)? Where's the sweet spot, and what is it really trading off? Bring me your reasoning before Phase 4.
+</div>
+
+<hr>
+<p>
+That completes Phase 3: asyncio does real network work, the Semaphore bounds
+concurrency, and a bounded queue gives you backpressure with the conductor wiring it
+all together. Next is <strong>Checkpoint C</strong> (retrieval on the Semaphore and
+the queue), then Phase 4 makes the whole thing <em>survivable</em> — retries,
+strict completeness, and exactly-once resume.
+</p>
+
+<div class="sources">
+<p><strong>Sources</strong></p>
+<ol>
+<li id="s1"><strong>Primary —</strong> <a href="https://docs.python.org/3/library/asyncio-queue.html">asyncio — Queues</a> (<code>maxsize</code>, <code>put</code>/<code>get</code> blocking, <code>task_done</code>/<code>join</code>).</li>
+<li><a href="../reference/adr/0001-asyncio-role-network-enrichment.md">ADR-0001</a> — asyncio as the conductor wiring bounded queues / backpressure between stages.</li>
+</ol>
+</div>
+
+<div class="lesson-nav">
+<span>Phase 3 · Lesson 6 of 10</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Checkpoint C → Phase 4 (resilience &amp; exactly-once) ⚡⚙</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

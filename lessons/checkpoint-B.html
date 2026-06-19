@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkpoint B — Phase 1↔2 Interleave · RecSysBatch</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="eyebrow">Checkpoint B · after Phase 2 · interleaving — no new material</p>
+<h1>Checkpoint B</h1>
+<p class="subtitle">Two bugs, one symptom. The point of this checkpoint is to <em>not</em> let them blur together.</p>
+
+<p>
+You've now met two ways the co-occurrence count comes out wrong: the
+<strong>offset-sharding under-count</strong> (Phase 1) and the
+<strong>aggregation race</strong> (Phase 2). They share a symptom — the total is
+too low — which is exactly why they're dangerous to learn side by side: it's
+tempting to file them as "the same bug." They are not. Interleaving them now,
+while both are fresh, forces you to hold the <em>distinction</em>, not just the
+fact. Retrieve before you peek.
+</p>
+
+<h2>Tell them apart</h2>
+
+<div class="quiz" data-quiz>
+<p class="q">The threaded shared-counter race loses updates. Does the count come out too high or too low, and is it the same every run?</p>
+<button data-correct>Too low, and it varies run to run — lost updates are non-deterministic, depending on exactly when threads interleave.</button>
+<button>Too high, and identical every run — the double-write inflates a fixed amount.</button>
+<button>Too low, and identical every run — the loss is deterministic.</button>
+<p class="feedback" data-when-right>Right. Updates are lost, never duplicated, so it's an under-count — and because it depends on thread timing, the number wobbles between runs. That non-determinism is what makes races so nasty to reproduce and debug.</p>
+<p class="feedback" data-when-wrong>Lost updates only ever lose, so it's too low, not too high. And it's <em>not</em> stable: the exact loss depends on how threads interleave, so it changes run to run.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Offset-sharding also under-counts. How is its wrongness different in <em>character</em> from the race's?</p>
+<button data-correct>It's deterministic and structural — the same cross-shard pairs are lost every run, because no shard ever sees the split user whole.</button>
+<button>It's also non-deterministic, for the same thread-timing reason as the race.</button>
+<button>It actually over-counts, unlike the race.</button>
+<p class="feedback" data-when-right>Exactly. Same symptom (under-count), opposite character: offset loss is fixed and repeatable (a structural partitioning flaw), while the race's loss is timing-dependent. Same number every run vs. a wobble.</p>
+<p class="feedback" data-when-wrong>Offset-sharding has nothing to do with thread timing — it's single-threaded and deterministic. The same cross-shard pairs vanish every run. It under-counts, like the race, but for a structural reason.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Each bug has its OWN fix. Which pairing is correct?</p>
+<button data-correct>Race → partition→merge (or a lock); offset under-count → range-shard on user boundaries (+ the monotonicity guard).</button>
+<button>Race → range-shard; offset under-count → a lock around the counter.</button>
+<button>Both are fixed by adding a lock around the shared counter.</button>
+<p class="feedback" data-when-right>Yes — and not interchangeable. A lock can't recover pairs that were never formed (offset), and re-sharding does nothing about threads stomping a shared dict (race). Right fix to the right bug.</p>
+<p class="feedback" data-when-wrong>Swapping them fails: a lock does nothing for offset-sharding's missing pairs, and re-sharding does nothing for a thread race on a shared counter. Each cause needs its own fix.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">Partition→merge fixes the race with no lock at all. What property makes that safe?</p>
+<button data-correct>Counts merge by integer addition, which is associative and commutative — so independent partial counts can be summed in any order with nothing shared.</button>
+<button>The merge step acquires a hidden global lock that serializes the additions.</button>
+<button>Each thread runs on its own core, so the GIL guarantees correctness.</button>
+<p class="feedback" data-when-right>Right. No shared state means no race to guard. The merge is order-independent precisely because addition is associative + commutative — the same property that let range-shards be counted independently and summed.</p>
+<p class="feedback" data-when-wrong>There's no hidden lock, and cores/GIL aren't the reason. The safety comes from the math: addition is associative and commutative, so private partials sum cleanly in any order — nothing is shared, nothing needs guarding.</p>
+</div>
+
+<div class="quiz" data-quiz>
+<p class="q">The per-user pair cap (N≈200) bounded the work, yet your full-run measurement still threatened to blow up memory. What did the cap NOT bound?</p>
+<button data-correct>The size of the distinct-pair union across all users — the cap limits pairs per user, not how many different pairs exist overall.</button>
+<button>The number of ratings per user, which is what actually grows.</button>
+<button>Nothing — the cap bounds everything, and the blow-up was a measurement error.</button>
+<p class="feedback" data-when-right>Exactly the ADR-0003 residual risk you measured: ~9.7M distinct pairs from one shard. Per-user compute is capped; the union's diversity is not. That's why a real system adds top-K-per-movie or a count threshold T.</p>
+<p class="feedback" data-when-wrong>The cap does bound pairs per user — but the union of <em>distinct</em> pairs across ~200k users is a different quantity, and it's the one that grew. You watched it hit ~9.7M from a single shard.</p>
+</div>
+
+<h2>The throughline</h2>
+<p>
+One idea ties Phases 1 and 2 together: <strong>partition by the key you aggregate
+over, then merge by addition.</strong> Range-sharding partitions <em>users</em> so
+each shard's counts are independent and summable; partition→merge gives each worker
+a private counter so there's nothing to race. Same move, two places — and it works
+both times because addition doesn't care about order.
+</p>
+
+<div class="ask">
+<strong>Say it out loud (the real checkpoint).</strong> Without looking: the race and
+offset-sharding both make the count too low — explain to me why they are
+<em>not</em> the same bug, in terms of (1) deterministic vs. timing-dependent, and
+(2) which fix each one needs and why the other fix wouldn't work. If you reach for
+"add a lock" for both, that's the misconception this checkpoint exists to catch.
+</div>
+
+<hr>
+<div class="lesson-nav">
+<span>Checkpoint B · between Phase 2 and Phase 3</span>
+<span><a href="../reference/ROADMAP.md">Roadmap</a> · next: Phase 3 — the network stage &amp; backpressure ⚡</span>
+</div>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
